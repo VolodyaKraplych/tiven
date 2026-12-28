@@ -1,0 +1,44 @@
+# Compiled binaries
+/tiven
+/ui_engine
+*.exe
+
+# Native shared/static libraries
+*.so
+*.a
+*.dylib
+*.dll
+
+# Android build outputs
+*.apk
+*.aab
+*.idsig
+android/.gradle/
+android/app/build/
+android/app/.cxx/
+android/build/
+android/app/src/main/jniLibs/
+android/debug.keystore
+
+# Temporary screenshots & dumps (keep golden testdata images)
+/*.png
+/*.ppm
+*.ppm
+
+# Go profiling, logs, and coverage outputs
+*.prof
+*.pprof
+*.out
+*.log
+*.test
+
+# Tooling caches and generated LSP compile database
+.cache/
+compile_commands.json
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-matrix:
+    name: Go Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Configure Git LF line endings (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Verify zero external Go dependencies
+        shell: bash
+        run: |
+          if grep -q '^require' go.mod; then
+            echo "go.mod must remain dependency-free" >&2
+            cat go.mod >&2
+            exit 1
+          fi
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          UNFMT="$(gofmt -l .)"
+          if [ -n "$UNFMT" ]; then
+            echo "Unformatted files:" >&2
+            echo "$UNFMT" >&2
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test packages
+        run: go test -count=1 ./pkg/... ./internal/...
+
+      - name: Race detector (Linux)
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+
+      - name: Build Go examples (Linux)
+        if: runner.os == 'Linux'
+        run: go build ./examples/hello ./examples/dashboard ./examples/studio ./examples/wizard ./examples/mirror_client
+
+      - name: Golden visual tests
+        run: go test -count=1 -run TestGoldenWidgets ./pkg/widgets
+
+      - name: Pure-Go build check (CGO_ENABLED=0)
+        shell: bash
+        run: CGO_ENABLED=0 go build ./pkg/... ./internal/...
+
+  c-abi:
+    name: Pure-C ABI & FFI Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build libtiven.a and run C, Overlay, C++, and Rust examples
+        run: |
+          mkdir -p /tmp/tiven-capi
+          for src in tiven_capi renderer_cpu font_engine texture_cache; do
+            gcc -O2 -fPIC -Wall -Wextra -Werror \
+              -Iinclude -Ipkg/render/csrc/common -Ipkg/render/csrc/cpu \
+              -c "pkg/render/csrc/cpu/${src}.c" \
+              -o "/tmp/tiven-capi/${src}.o"
+          done
+          ar rcs /tmp/tiven-capi/libtiven.a /tmp/tiven-capi/*.o
+
+          gcc -O2 -Wall -Wextra -Werror -Iinclude examples/embed_c/main.c /tmp/tiven-capi/libtiven.a -lm -ldl -lpthread -o /tmp/tiven_embed_c
+          OUT_C="$(/tmp/tiven_embed_c --out /tmp/tiven_embed_c.ppm)"
+          echo "$OUT_C"
+          echo "$OUT_C" | grep -q "Mode 1 OK"
+          echo "$OUT_C" | grep -q "Mode 2 OK"
+
+          gcc -O2 -Wall -Wextra -Werror -Iinclude examples/embed_overlay/main.c /tmp/tiven-capi/libtiven.a -lm -ldl -lpthread -o /tmp/tiven_embed_overlay
+          OUT_OV="$(/tmp/tiven_embed_overlay --out /tmp/tiven_embed_overlay.ppm)"
+          echo "$OUT_OV"
+          echo "$OUT_OV" | grep -q "Overlay Mode 1 OK"
+          echo "$OUT_OV" | grep -q "Overlay Mode 2 OK"
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude examples/embed_cpp/main.cpp /tmp/tiven-capi/libtiven.a -lm -ldl -lpthread -o /tmp/tiven_embed_cpp
+          /tmp/tiven_embed_cpp | tee /tmp/out_cpp.txt
+          grep -q "C++20 OK" /tmp/out_cpp.txt
+
+          if command -v rustc >/dev/null 2>&1; then
+            rustc -O examples/embed_rust/main.rs -L native=/tmp/tiven-capi -l static=tiven -l m -l dl -l pthread -o /tmp/tiven_embed_rust
+            /tmp/tiven_embed_rust | tee /tmp/out_rs.txt
+            grep -q "Rust OK" /tmp/out_rs.txt
+          fi
+
+  android-arm64:
+    name: Android arm64-v8a Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Verify Android package graph
+        run: GOOS=android GOARCH=arm64 CGO_ENABLED=1 go list ./...
+
+      - name: Cross-compile arm64-v8a shared libraries
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "Android NDK not present on runner, skipping .so build"
+            exit 0
+          fi
+          CC_ARM64="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          if [ ! -x "$CC_ARM64" ]; then
+            echo "NDK clang not found at $CC_ARM64" >&2
+            exit 1
+          fi
+          OUT_DIR="/tmp/tiven-arm64"
+          mkdir -p "$OUT_DIR"
+          GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC_ARM64" \
+            CGO_CFLAGS="-Wno-unused-parameter" \
+            go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o "$OUT_DIR/libtiven_go.so" ./cmd/android
+          GLUE_DIR="$NDK/sources/android/native_app_glue"
+          "$CC_ARM64" -shared -O3 -fPIC \
+            -I"$GLUE_DIR" \
+            android/app/src/main/cpp/android_main.c \
+            "$GLUE_DIR/android_native_app_glue.c" \
+            -L"$OUT_DIR" -ltiven_go -Wl,-rpath,'$ORIGIN' \
+            -u ANativeActivity_onCreate \
+            -landroid -llog -lm \
+            -o "$OUT_DIR/libtiven_jni.so"
+          nm -D "$OUT_DIR/libtiven_go.so" | grep -q "TivenAndroidAttach"
+          nm -D "$OUT_DIR/libtiven_jni.so" | grep -q "ANativeActivity_onCreate"

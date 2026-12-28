@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Build static C ABI archive (libtiven.a + include/tiven.h)
+        run: |
+          mkdir -p /tmp/tiven-capi dist
+          for src in tiven_capi renderer_cpu font_engine texture_cache; do
+            gcc -O2 -fPIC -Wall -Wextra -Werror \
+              -Iinclude -Ipkg/render/csrc/common -Ipkg/render/csrc/cpu \
+              -c "pkg/render/csrc/cpu/${src}.c" \
+              -o "/tmp/tiven-capi/${src}.o"
+          done
+          ar rcs /tmp/tiven-capi/libtiven.a /tmp/tiven-capi/*.o
+          cp include/tiven.h /tmp/tiven-capi/
+          tar -C /tmp/tiven-capi -czf dist/tiven-c-abi-linux-amd64.tar.gz libtiven.a tiven.h
+
+      - name: Build Linux CLI binary
+        run: go build -trimpath -ldflags="-s -w" -o dist/tiven-linux-amd64 .
+
+      - name: Build Android debug APK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -n "$NDK" ] && [ -d "$NDK" ]; then
+            ANDROID_NDK_HOME="$NDK" bash android/build_android.sh
+            if [ -f android/tiven-debug.apk ]; then
+              cp android/tiven-debug.apk dist/tiven-debug.apk
+            fi
+          fi
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

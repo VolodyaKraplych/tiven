@@ -1,0 +1,20 @@
+CompileFlags:
+  CompilationDatabase: .
+  Add:
+    - -Wno-unused-parameter
+    - -Wno-unused-variable
+---
+If:
+  PathMatch: pkg/render/csrc/(win32|darwin)/.*
+Diagnostics:
+  Suppress: "*"
+---
+If:
+  PathMatch: pkg/render/cgo_(win32_windows|darwin|android)\.(c|m)
+Diagnostics:
+  Suppress: "*"
+---
+If:
+  PathMatch: pkg/render/csrc/(wayland|vulkan)/.*\.c
+Diagnostics:
+  UnusedIncludes: None

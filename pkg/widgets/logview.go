@@ -1,0 +1,287 @@
+package widgets
+
+import (
+	"strings"
+	"sync"
+
+	"github.com/VolodyaKraplych/tiven/pkg/core"
+	"github.com/VolodyaKraplych/tiven/pkg/render"
+)
+
+// LogLevel classifies severity for entries rendered inside LogView.
+type LogLevel uint8
+
+const (
+	LogInfo LogLevel = iota
+	LogWarn
+	LogError
+)
+
+// LogEntry holds a single log message and its severity level.
+type LogEntry struct {
+	Level   LogLevel
+	Message string
+}
+
+// LogView is a thread-safe, virtualized ring-buffer log viewer with
+// auto-scroll pause and resume.
+type LogView struct {
+	mu         sync.Mutex
+	entries    []LogEntry
+	head       int
+	count      int
+	capacity   int
+	Scroll     *ScrollView
+	AutoScroll bool
+	RowHeight  float32
+	FontSize   int
+	userPaused bool
+	lastViewH  float32
+}
+
+// NewLogView creates a LogView backed by a fixed-size ring buffer.
+// A non-positive capacity defaults to 1024 entries.
+func NewLogView(capacity int) *LogView {
+	if capacity <= 0 {
+		capacity = 1024
+	}
+	return &LogView{
+		entries:    make([]LogEntry, capacity),
+		capacity:   capacity,
+		Scroll:     NewScrollView(),
+		AutoScroll: true,
+		RowHeight:  20,
+		FontSize:   12,
+	}
+}
+
+func (lv *LogView) contentHeightLocked() float32 {
+	return float32(lv.count)*lv.RowHeight + 8
+}
+
+func (lv *LogView) maxScrollLocked(viewH float32) float32 {
+	ch := lv.contentHeightLocked()
+	if ch <= viewH {
+		return 0
+	}
+	return ch - viewH
+}
+
+func (lv *LogView) entryAtLocked(idx int) LogEntry {
+	oldest := (lv.head - lv.count + lv.capacity) % lv.capacity
+	return lv.entries[(oldest+idx)%lv.capacity]
+}
+
+// Append writes a log entry into the ring buffer without growing the backing slice.
+func (lv *LogView) Append(level LogLevel, msg string) {
+	if lv == nil {
+		return
+	}
+	lv.mu.Lock()
+	lv.entries[lv.head] = LogEntry{Level: level, Message: msg}
+	lv.head = (lv.head + 1) % lv.capacity
+	if lv.count < lv.capacity {
+		lv.count++
+	}
+	ch := lv.contentHeightLocked()
+	lv.Scroll.ContentHeight = ch
+	if lv.AutoScroll && !lv.userPaused && lv.lastViewH > 0 {
+		maxY := max(ch-lv.lastViewH, 0)
+		lv.Scroll.OffsetY = maxY
+		lv.Scroll.TargetY = maxY
+	}
+	lv.mu.Unlock()
+}
+
+// Clear empties the ring buffer and resets scroll state.
+func (lv *LogView) Clear() {
+	if lv == nil {
+		return
+	}
+	lv.mu.Lock()
+	for i := range lv.entries {
+		lv.entries[i] = LogEntry{}
+	}
+	lv.head = 0
+	lv.count = 0
+	lv.userPaused = false
+	lv.Scroll.ContentHeight = 8
+	lv.Scroll.OffsetY = 0
+	lv.Scroll.TargetY = 0
+	lv.mu.Unlock()
+}
+
+// Len returns the number of entries currently stored in the ring buffer.
+func (lv *LogView) Len() int {
+	if lv == nil {
+		return 0
+	}
+	lv.mu.Lock()
+	n := lv.count
+	lv.mu.Unlock()
+	return n
+}
+
+// CopyAll copies all buffered entries separated by newlines via in.ClipboardSet.
+func (lv *LogView) CopyAll(in *core.InputSnapshot) bool {
+	if lv == nil || in == nil || in.ClipboardSet == nil {
+		return false
+	}
+	lv.mu.Lock()
+	if lv.count == 0 {
+		lv.mu.Unlock()
+		return false
+	}
+	var b strings.Builder
+	for i := range lv.count {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		e := lv.entryAtLocked(i)
+		b.WriteString(logLevelTag(e.Level))
+		b.WriteByte(' ')
+		b.WriteString(e.Message)
+	}
+	out := b.String()
+	lv.mu.Unlock()
+	in.ClipboardSet(out)
+	return true
+}
+
+func (lv *LogView) ensureScroll() *ScrollView {
+	if lv.Scroll == nil {
+		lv.Scroll = NewScrollView()
+	}
+	if lv.RowHeight <= 0 {
+		lv.RowHeight = 20
+	}
+	if lv.FontSize <= 0 {
+		lv.FontSize = 12
+	}
+	return lv.Scroll
+}
+
+// Update handles wheel/scrollbar scrolling, auto-scroll pause/resume, and Ctrl+C copy.
+func (lv *LogView) Update(r core.Rect, in *core.InputSnapshot) bool {
+	if lv == nil || in == nil {
+		return false
+	}
+	lv.mu.Lock()
+	sv := lv.ensureScroll()
+	lv.lastViewH = r.H
+	sv.ContentHeight = lv.contentHeightLocked()
+	prevTarget := sv.TargetY
+	scrolled := sv.Update(r, in, 1.0)
+	maxY := lv.maxScrollLocked(r.H)
+	if r.Contains(float32(in.MouseX), float32(in.MouseY)) {
+		if in.ScrollY < 0 || (lv.Scroll.dragBar && lv.Scroll.TargetY < maxY-4) {
+			lv.userPaused = true
+		} else if lv.Scroll.TargetY >= maxY-4 || lv.Scroll.TargetY > prevTarget && lv.Scroll.TargetY >= maxY-4 {
+			lv.userPaused = false
+		}
+	}
+	if maxY == 0 {
+		lv.userPaused = false
+	}
+	wantCopy := (in.Mods&core.ModCtrl) != 0 && (in.KeyPressed == 'c' || in.KeyPressed == 'C') && r.Contains(float32(in.MouseX), float32(in.MouseY))
+	lv.mu.Unlock()
+
+	if wantCopy {
+		lv.CopyAll(in)
+	}
+	return scrolled
+}
+
+// StepAnim advances scroll smoothing and keeps auto-scroll pinned when not paused.
+func (lv *LogView) StepAnim(r core.Rect, dt float32) bool {
+	if lv == nil {
+		return false
+	}
+	lv.mu.Lock()
+	sv := lv.ensureScroll()
+	lv.lastViewH = r.H
+	sv.ContentHeight = lv.contentHeightLocked()
+	maxY := lv.maxScrollLocked(r.H)
+	if lv.AutoScroll && !lv.userPaused {
+		sv.TargetY = maxY
+		sv.OffsetY = maxY
+		lv.mu.Unlock()
+		return false
+	}
+	active := sv.StepAnim(r.H, dt)
+	if sv.OffsetY >= maxY-4 {
+		lv.userPaused = false
+	}
+	lv.mu.Unlock()
+	return active
+}
+
+// Draw renders only visible log entries using semantic ThemePalette tokens.
+func (lv *LogView) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect, accent uint32) {
+	if lv == nil || u == nil {
+		return
+	}
+	th = core.ResolveTheme(th)
+	if accent == 0 {
+		accent = th.Accent
+	}
+
+	lv.mu.Lock()
+	defer lv.mu.Unlock()
+
+	sv := lv.ensureScroll()
+	lv.lastViewH = r.H
+	sv.ContentHeight = lv.contentHeightLocked()
+
+	u.Rect(r.X, r.Y, r.W, r.H, th.Sunken, th.Sunken, th.Border, 8, 1.0)
+	inner := core.Rect{X: r.X + 2, Y: r.Y + 2, W: r.W - 4, H: r.H - 4}
+	lv.Scroll.Begin(u, inner, false)
+
+	if lv.count > 0 {
+		first := max(int((lv.Scroll.OffsetY-4)/lv.RowHeight), 0)
+		last := min(first+int(inner.H/lv.RowHeight)+3, lv.count)
+		tagW, _ := render.MeasureText("[ERR] ", core.FontMono, lv.FontSize, u.Scale)
+		rowW := inner.W - lv.Scroll.ScrollbarW - 6
+		for i := first; i < last; i++ {
+			ry := inner.Y + 4 + float32(i)*lv.RowHeight - lv.Scroll.OffsetY
+			if i%2 == 1 {
+				u.Rect(inner.X+2, ry, rowW, lv.RowHeight, th.SurfaceSub, th.SurfaceSub, 0, 0, 0)
+			}
+			e := lv.entryAtLocked(i)
+			tag := logLevelTag(e.Level)
+			tagCol := logLevelColor(e.Level, th)
+			msgCol := th.TextSecondary
+			if e.Level == LogError {
+				msgCol = th.Danger
+			} else if e.Level == LogWarn {
+				msgCol = th.Warning
+			}
+			u.Text(inner.X+8, ry+3, core.FontMono, lv.FontSize, tagCol, tag)
+			u.Text(inner.X+8+tagW, ry+3, core.FontMono, lv.FontSize, msgCol, e.Message)
+		}
+	}
+
+	lv.Scroll.End(u, th, inner, accent)
+}
+
+func logLevelTag(lvl LogLevel) string {
+	switch lvl {
+	case LogWarn:
+		return "[WRN]"
+	case LogError:
+		return "[ERR]"
+	default:
+		return "[INF]"
+	}
+}
+
+func logLevelColor(lvl LogLevel, th *core.ThemePalette) uint32 {
+	switch lvl {
+	case LogWarn:
+		return th.Warning
+	case LogError:
+		return th.Danger
+	default:
+		return th.TextMuted
+	}
+}
