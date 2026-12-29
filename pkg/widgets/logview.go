@@ -99,9 +99,7 @@ func (lv *LogView) Clear() {
 		return
 	}
 	lv.mu.Lock()
-	for i := range lv.entries {
-		lv.entries[i] = LogEntry{}
-	}
+	clear(lv.entries)
 	lv.head = 0
 	lv.count = 0
 	lv.userPaused = false

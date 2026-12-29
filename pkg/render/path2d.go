@@ -2,9 +2,11 @@ package render
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
 )
@@ -87,7 +89,7 @@ func (p *Path2D) CubicTo(c1x, c1y, c2x, c2y, x, y float32) {
 
 func (p *Path2D) Arc(cx, cy, r, a0, a1 float32) {
 	const steps = 16
-	for i := 0; i <= steps; i++ {
+	for i := range steps + 1 {
 		a := float64(a0) + float64(a1-a0)*float64(i)/float64(steps)
 		x := cx + r*float32(math.Cos(a))
 		y := cy + r*float32(math.Sin(a))
@@ -107,28 +109,60 @@ func (p *Path2D) Close() {
 
 // Stroke draws all segments of p into u with zero heap allocations.
 func (p *Path2D) Stroke(u *UIBuilder, color uint32, width float32) {
-	if p == nil || u == nil {
+	if p == nil || u == nil || len(p.segs) == 0 {
 		return
 	}
 	if width < 0.5 {
 		width = 1.5
 	}
-	for i := range p.segs {
-		s := &p.segs[i]
-		u.Line(s.x0, s.y0, s.x1, s.y1, width, color)
+	s := u.Scale
+	col := u.applyOpacity(color)
+	bw := width * s
+	n := len(p.segs)
+	start := len(u.cmds)
+	u.cmds = slices.Grow(u.cmds, n)[:start+n]
+	dstCmds := u.cmds[start:]
+	for i := range n {
+		seg := &p.segs[i]
+		dstCmds[i] = DrawCmd{
+			Kind:    cmdLine,
+			X:       seg.x0 * s,
+			Y:       seg.y0 * s,
+			W:       seg.x1 * s,
+			H:       seg.y1 * s,
+			Color:   col,
+			BorderW: bw,
+		}
 	}
 }
 
 // StrokeScaled draws p mapped from (0..viewBox.X, 0..viewBox.Y) into dst.
 func (p *Path2D) StrokeScaled(u *UIBuilder, dst core.Rect, viewBox core.Point, color core.Color, strokeW float32) {
-	if p == nil || u == nil || viewBox.X <= 0 || viewBox.Y <= 0 {
+	if p == nil || u == nil || viewBox.X <= 0 || viewBox.Y <= 0 || len(p.segs) == 0 {
 		return
 	}
-	sx := dst.W / viewBox.X
-	sy := dst.H / viewBox.Y
-	for i := range p.segs {
-		s := &p.segs[i]
-		u.Line(dst.X+s.x0*sx, dst.Y+s.y0*sy, dst.X+s.x1*sx, dst.Y+s.y1*sy, strokeW, color)
+	s := u.Scale
+	ox := dst.X * s
+	oy := dst.Y * s
+	sx := (dst.W / viewBox.X) * s
+	sy := (dst.H / viewBox.Y) * s
+	col := u.applyOpacity(color)
+	bw := strokeW * s
+	n := len(p.segs)
+	start := len(u.cmds)
+	u.cmds = slices.Grow(u.cmds, n)[:start+n]
+	dstCmds := u.cmds[start:]
+	for i := range n {
+		seg := &p.segs[i]
+		dstCmds[i] = DrawCmd{
+			Kind:    cmdLine,
+			X:       ox + seg.x0*sx,
+			Y:       oy + seg.y0*sy,
+			W:       ox + seg.x1*sx,
+			H:       oy + seg.y1*sy,
+			Color:   col,
+			BorderW: bw,
+		}
 	}
 }
 
@@ -245,15 +279,15 @@ type svgIconEntry struct {
 	vbW, vbH float32
 }
 
-// Pre-compiled SVG icon registry (built-in and custom icons).
+// Pre-compiled SVG icon registry (lock-free snapshot reads, copy-on-write registration).
 var (
-	svgIconMu        sync.RWMutex
-	compiledSVGIcons map[string]svgIconEntry
+	svgIconMu        sync.Mutex
+	compiledSVGIcons atomic.Pointer[map[string]svgIconEntry]
 )
 
-func initSVGIconsLocked() {
-	if compiledSVGIcons != nil {
-		return
+func initSVGIconsLocked() map[string]svgIconEntry {
+	if p := compiledSVGIcons.Load(); p != nil {
+		return *p
 	}
 	defs := map[string]string{
 		"camera":        "M 3 8 L 7 8 L 9 5 L 15 5 L 17 8 L 21 8 L 21 19 L 3 19 Z M 12 10 Q 15 10 15 13 Q 15 16 12 16 Q 9 16 9 13 Q 9 10 12 10",
@@ -292,33 +326,31 @@ func initSVGIconsLocked() {
 		"chevron-right": "M 9 6 L 15 12 L 9 18",
 		"chevron-down":  "M 6 9 L 12 15 L 18 9",
 	}
-	compiledSVGIcons = make(map[string]svgIconEntry, len(defs))
+	m := make(map[string]svgIconEntry, len(defs))
 	for k, v := range defs {
-		compiledSVGIcons[k] = svgIconEntry{path: ParseSVGPath(v), vbW: 24, vbH: 24}
+		m[k] = svgIconEntry{path: ParseSVGPath(v), vbW: 24, vbH: 24}
 	}
+	compiledSVGIcons.Store(&m)
+	return m
 }
 
-func initSVGIcons() {
-	svgIconMu.RLock()
-	ready := compiledSVGIcons != nil
-	svgIconMu.RUnlock()
-	if ready {
-		return
+func loadSVGIcons() map[string]svgIconEntry {
+	if p := compiledSVGIcons.Load(); p != nil {
+		return *p
 	}
 	svgIconMu.Lock()
-	initSVGIconsLocked()
+	m := initSVGIconsLocked()
 	svgIconMu.Unlock()
+	return m
 }
 
 // DrawSVGIcon draws a pre-compiled vector SVG icon at (x, y).
 func DrawSVGIcon(u *UIBuilder, name string, x, y, size float32, color uint32) {
-	initSVGIcons()
-	svgIconMu.RLock()
-	e, ok := compiledSVGIcons[name]
+	icons := loadSVGIcons()
+	e, ok := icons[name]
 	if !ok {
-		e, ok = compiledSVGIcons[strings.ToLower(name)]
+		e, ok = icons[strings.ToLower(name)]
 	}
-	svgIconMu.RUnlock()
 	if !ok || e.path == nil {
 		return
 	}
@@ -343,11 +375,9 @@ func DrawSVGPath(u *UIBuilder, d string, dst core.Rect, viewBox core.Point, colo
 
 // BuiltinSVGIconNames returns all registered vector SVG icon names.
 func BuiltinSVGIconNames() []string {
-	initSVGIcons()
-	svgIconMu.RLock()
-	defer svgIconMu.RUnlock()
-	names := make([]string, 0, len(compiledSVGIcons))
-	for k := range compiledSVGIcons {
+	icons := loadSVGIcons()
+	names := make([]string, 0, len(icons))
+	for k := range icons {
 		names = append(names, k)
 	}
 	return names

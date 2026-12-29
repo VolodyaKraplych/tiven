@@ -1,8 +1,8 @@
 package widgets
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
 	"github.com/VolodyaKraplych/tiven/pkg/i18n"
@@ -506,12 +506,14 @@ func (sp *Stepper) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect,
 	render.DrawIcon(u, "plus", plusR.X+(plusR.W-14)*0.5, plusR.Y+(plusR.H-14)*0.5, 14, pFg)
 
 	// Center value
-	valStr := fmt.Sprintf("%d%s", sp.Value, sp.Unit)
+	var buf [64]byte
+	valBytes := strconv.AppendInt(buf[:0], int64(sp.Value), 10)
+	valBytes = append(valBytes, sp.Unit...)
 	vCol := th.TextPrimary
 	if sp.Disabled {
 		vCol = th.TextMuted
 	}
-	u.TextCentered(valR.X, valR.Y, valR.W, valR.H, core.FontMono, 13, vCol, valStr)
+	u.TextCenteredBytes(valR.X, valR.Y, valR.W, valR.H, core.FontMono, 13, vCol, valBytes)
 }
 
 // ProgressBar Widget (Determinate core.Spring Fill & Indeterminate Shimmer)
@@ -568,9 +570,11 @@ func (pb *ProgressBar) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.R
 		if pct > 100 {
 			pct = 100
 		}
-		ps := fmt.Sprintf("%d%%", pct)
-		pw, _ := render.MeasureText(ps, core.FontMono, 12, u.Scale)
-		u.Text(r.X+r.W-pw, r.Y, core.FontMono, 12, accent, ps)
+		var buf [16]byte
+		ps := strconv.AppendInt(buf[:0], int64(pct), 10)
+		ps = append(ps, '%')
+		pw, _ := render.MeasureTextBytes(ps, core.FontMono, 12, u.Scale)
+		u.TextBytes(r.X+r.W-pw, r.Y, core.FontMono, 12, accent, ps)
 	} else {
 		ps := i18n.Resolve(pb.I18n).T("progress.loading")
 		pw, _ := render.MeasureText(ps, core.FontMono, 11, u.Scale)

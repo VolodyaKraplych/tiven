@@ -1,6 +1,7 @@
 package widgets
 
 import (
+	"hash/maphash"
 	"unicode"
 	"unicode/utf8"
 
@@ -80,27 +81,27 @@ type truncCacheEntry struct {
 	maxWi  int
 	scaleI int
 	result string
+	resW   float32
+	resH   float32
 }
 
-var truncCache [256]truncCacheEntry
+var (
+	truncCache    [256]truncCacheEntry
+	truncHashSeed = maphash.MakeSeed()
+)
 
-// TruncateText truncates s with "..." to fit within maxW DIPs (results are cached).
-func TruncateText(s string, fontID core.FontID, pxSize int, maxW float32, scale float32) string {
-	w, _ := render.MeasureText(s, fontID, pxSize, scale)
+func truncateTextMeasured(s string, fontID core.FontID, pxSize int, maxW float32, scale float32) (string, float32, float32) {
+	w, h := render.MeasureText(s, fontID, pxSize, scale)
 	if w <= maxW || maxW < 24 {
-		return s
+		return s, w, h
 	}
 	maxWi := int(maxW)
 	scaleI := int(scale * 100)
-	var h uint64 = 14695981039346656037
-	for i := 0; i < len(s); i++ {
-		h ^= uint64(s[i])
-		h *= 1099511628211
-	}
-	slot := (h ^ uint64(int(fontID)*31+pxSize*17+maxWi*7+scaleI*13)) & 255
+	hval := maphash.String(truncHashSeed, s)
+	slot := (hval ^ uint64(int(fontID)*31+pxSize*17+maxWi*7+scaleI*13)) & 255
 	ce := &truncCache[slot]
 	if ce.src == s && ce.fontID == fontID && ce.pxSize == pxSize && ce.maxWi == maxWi && ce.scaleI == scaleI {
-		return ce.result
+		return ce.result, ce.resW, ce.resH
 	}
 	var scratch [256]byte
 	runes := []rune(s)
@@ -123,12 +124,21 @@ func TruncateText(s string, fontID core.FontID, pxSize int, maxW float32, scale 
 	if lo > 0 {
 		res = string(runes[:lo]) + "..."
 	}
+	rw, rh := render.MeasureText(res, fontID, pxSize, scale)
 	ce.src = s
 	ce.fontID = fontID
 	ce.pxSize = pxSize
 	ce.maxWi = maxWi
 	ce.scaleI = scaleI
 	ce.result = res
+	ce.resW = rw
+	ce.resH = rh
+	return res, rw, rh
+}
+
+// TruncateText truncates s with "..." to fit within maxW DIPs (results are cached).
+func TruncateText(s string, fontID core.FontID, pxSize int, maxW float32, scale float32) string {
+	res, _, _ := truncateTextMeasured(s, fontID, pxSize, maxW, scale)
 	return res
 }
 

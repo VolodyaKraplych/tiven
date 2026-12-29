@@ -226,7 +226,7 @@ func (ce *CodeEditor) visualCol(runes []rune, col int) int {
 	}
 	tabSz := ce.tabSize()
 	vcol := 0
-	for i := 0; i < col; i++ {
+	for i := range col {
 		if runes[i] == '\t' {
 			vcol += tabSz - (vcol % tabSz)
 		} else {
@@ -269,9 +269,9 @@ func (ce *CodeEditor) SetText(source string) {
 }
 
 func (ce *CodeEditor) loadText(source string) {
-	raw := strings.Split(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
 	ce.lines = ce.lines[:0]
-	for _, ln := range raw {
+	for ln := range strings.SplitSeq(source, "\n") {
+		ln = strings.TrimSuffix(ln, "\r")
 		cl := codeLine{Runes: []rune(ln), Str: ln}
 		cl.Tokens = ceTokenizeLine(ce.Lang, ln)
 		ce.lines = append(ce.lines, cl)
@@ -424,6 +424,15 @@ func (ce *CodeEditor) deleteSelection() bool {
 
 func (ce *CodeEditor) insertText(s string) {
 	if s == "" {
+		return
+	}
+	if strings.IndexByte(s, '\n') < 0 {
+		s = strings.TrimSuffix(s, "\r")
+		cur := &ce.lines[ce.CursorLine]
+		ins := []rune(s)
+		cur.Runes = append(cur.Runes[:ce.CursorCol], append(ins, cur.Runes[ce.CursorCol:]...)...)
+		ce.CursorCol += len(ins)
+		ce.retokenize(ce.CursorLine)
 		return
 	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
@@ -989,33 +998,44 @@ func (ce *CodeEditor) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 
 		// Syntax-highlighted tokens with tab-stop expansion
 		tx := inner.X + gutterW + 10
-		vcol := 0
-		tabSz := ce.tabSize()
-		for _, tok := range ce.lines[i].Tokens {
-			col := tokenColor(tok.Kind, th)
-			s := tok.Text
-			segStart := 0
-			for p := 0; p < len(s); p++ {
-				if s[p] == '\t' {
-					if p > segStart {
-						seg := s[segStart:p]
-						u.Text(tx, ly+2, core.FontMono, ce.FontSize, col, seg)
-						tw, _ := render.MeasureText(seg, core.FontMono, ce.FontSize, u.Scale)
-						tx += tw
-						vcol += utf8.RuneCountInString(seg)
-					}
-					spaces := tabSz - (vcol % tabSz)
-					vcol += spaces
-					tx += float32(spaces) * charW
-					segStart = p + 1
-				}
-			}
-			if segStart < len(s) {
-				seg := s[segStart:]
-				u.Text(tx, ly+2, core.FontMono, ce.FontSize, col, seg)
-				tw, _ := render.MeasureText(seg, core.FontMono, ce.FontSize, u.Scale)
+		hasTab := strings.IndexByte(ce.lines[i].Str, '\t') >= 0
+		if !hasTab {
+			for _, tok := range ce.lines[i].Tokens {
+				col := tokenColor(tok.Kind, th)
+				s := tok.Text
+				u.Text(tx, ly+2, core.FontMono, ce.FontSize, col, s)
+				tw, _ := render.MeasureText(s, core.FontMono, ce.FontSize, u.Scale)
 				tx += tw
-				vcol += utf8.RuneCountInString(seg)
+			}
+		} else {
+			vcol := 0
+			tabSz := ce.tabSize()
+			for _, tok := range ce.lines[i].Tokens {
+				col := tokenColor(tok.Kind, th)
+				s := tok.Text
+				segStart := 0
+				for p := 0; p < len(s); p++ {
+					if s[p] == '\t' {
+						if p > segStart {
+							seg := s[segStart:p]
+							u.Text(tx, ly+2, core.FontMono, ce.FontSize, col, seg)
+							tw, _ := render.MeasureText(seg, core.FontMono, ce.FontSize, u.Scale)
+							tx += tw
+							vcol += utf8.RuneCountInString(seg)
+						}
+						spaces := tabSz - (vcol % tabSz)
+						vcol += spaces
+						tx += float32(spaces) * charW
+						segStart = p + 1
+					}
+				}
+				if segStart < len(s) {
+					seg := s[segStart:]
+					u.Text(tx, ly+2, core.FontMono, ce.FontSize, col, seg)
+					tw, _ := render.MeasureText(seg, core.FontMono, ce.FontSize, u.Scale)
+					tx += tw
+					vcol += utf8.RuneCountInString(seg)
+				}
 			}
 		}
 
@@ -1190,7 +1210,7 @@ func (ce *CodeEditor) drawCompletionPopup(u *render.UIBuilder, th *core.ThemePal
 	}
 	u.Shadow(ax, ay+3, boxW, boxH, 6, 12, th.ShadowColor)
 	u.Rect(ax, ay, boxW, boxH, th.Elevated, th.Elevated, th.Border, 6, 1.0)
-	for i := 0; i < maxShow; i++ {
+	for i := range maxShow {
 		idx := startIdx + i
 		if idx >= len(ce.Completions) {
 			break

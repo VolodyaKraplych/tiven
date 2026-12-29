@@ -1,7 +1,8 @@
 package widgets
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
@@ -107,26 +108,26 @@ func (dt *DataTable) Rebuild() {
 	if dt.SortCol >= 0 && dt.SortCol < len(dt.Columns) {
 		col := dt.SortCol
 		asc := dt.SortAsc
-		sort.SliceStable(dt.visible, func(a, b int) bool {
-			ra := dt.Rows[dt.visible[a]]
-			rb := dt.Rows[dt.visible[b]]
+		slices.SortStableFunc(dt.visible, func(a, b int) int {
+			ra := dt.Rows[a]
+			rb := dt.Rows[b]
+			var c int
 			if col < len(ra.HasNumeric) && col < len(rb.HasNumeric) && ra.HasNumeric[col] && rb.HasNumeric[col] {
-				if asc {
-					return ra.Numeric[col] < rb.Numeric[col]
+				c = cmp.Compare(ra.Numeric[col], rb.Numeric[col])
+			} else {
+				va, vb := "", ""
+				if col < len(ra.Cells) {
+					va = strings.ToLower(ra.Cells[col])
 				}
-				return ra.Numeric[col] > rb.Numeric[col]
+				if col < len(rb.Cells) {
+					vb = strings.ToLower(rb.Cells[col])
+				}
+				c = cmp.Compare(va, vb)
 			}
-			va, vb := "", ""
-			if col < len(ra.Cells) {
-				va = strings.ToLower(ra.Cells[col])
+			if !asc {
+				return -c
 			}
-			if col < len(rb.Cells) {
-				vb = strings.ToLower(rb.Cells[col])
-			}
-			if asc {
-				return va < vb
-			}
-			return va > vb
+			return c
 		})
 	}
 }
@@ -360,14 +361,12 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 		} else if i == dt.hoverCol {
 			fg = th.TextPrimary
 		}
-		label := truncateText(col.Title, core.FontBold, 12, col.Width-26, u.Scale)
+		label, tw, _ := truncateTextMeasured(col.Title, core.FontBold, 12, col.Width-26, u.Scale)
 		lx := cx + 10
 		switch col.Align {
 		case AlignRight:
-			tw, _ := render.MeasureText(label, core.FontBold, 12, u.Scale)
 			lx = cx + col.Width - tw - 22
 		case AlignCenter:
-			tw, _ := render.MeasureText(label, core.FontBold, 12, u.Scale)
 			lx = cx + (col.Width-tw)*0.5
 		}
 		u.Text(lx, r.Y+(dt.HeaderH-hdrTextH)*0.5, core.FontBold, 12, fg, label)
@@ -447,7 +446,8 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 					bx := x + 8
 					by := ry + (dt.RowHeight-20)*0.5
 					u.Rect(bx, by, bw, 20, th.ChipBg, 0, bc, 10, 1.0)
-					u.TextCentered(bx, by, bw, 20, core.FontMono, 10, bc, truncateText(val, core.FontMono, 10, bw-10, u.Scale))
+					btxt, btw, bth := truncateTextMeasured(val, core.FontMono, 10, bw-10, u.Scale)
+					u.Text(bx+(bw-btw)*0.5, by+(20-bth)*0.5, core.FontMono, 10, bc, btxt)
 				}
 			} else {
 				fid := core.FontSans
@@ -456,14 +456,12 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 					fid = core.FontMono
 					fg = th.TextSecondary
 				}
-				txt := truncateText(val, fid, 12, col.Width-18, u.Scale)
+				txt, tw, _ := truncateTextMeasured(val, fid, 12, col.Width-18, u.Scale)
 				tx := x + 10
 				switch col.Align {
 				case AlignRight:
-					tw, _ := render.MeasureText(txt, fid, 12, u.Scale)
 					tx = x + col.Width - tw - 10
 				case AlignCenter:
-					tw, _ := render.MeasureText(txt, fid, 12, u.Scale)
 					tx = x + (col.Width-tw)*0.5
 				}
 				u.Text(tx, ry+(dt.RowHeight-cellTextH)*0.5, fid, 12, fg, txt)

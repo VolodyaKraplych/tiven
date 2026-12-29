@@ -294,3 +294,28 @@ func TestScrollClipAndNoHoverSmear(t *testing.T) {
 		t.Fatalf("expected new hover color at (120,114), got #%02x%02x%02x", pxNew.R, pxNew.G, pxNew.B)
 	}
 }
+
+func TestHeadlessOpenSizingMethods(t *testing.T) {
+	be, err := Open(OpenOptions{
+		Backend:       "headless",
+		Width:         640,
+		Height:        480,
+		MinWidth:      320,
+		MinHeight:     240,
+		MaxWidth:      1280,
+		MaxHeight:     960,
+		Resizable:     false,
+		Title:         "sizing-test",
+		Threads:       1,
+		ScaleOverride: 1.0,
+		Decor:         core.DecorCSD,
+	})
+	if err != nil {
+		t.Fatalf("headless open failed: %v", err)
+	}
+	defer be.Close()
+	be.SetMinSize(400, 300)
+	be.SetMaxSize(1024, 768)
+	be.SetResizable(true)
+	be.SetResizable(false)
+}

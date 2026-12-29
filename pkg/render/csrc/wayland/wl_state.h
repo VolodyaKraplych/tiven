@@ -24,6 +24,8 @@
 typedef struct WlWindowState {
   int width, height;                  /* current logical DIP size */
   int min_w, min_h;                   /* logical minimum size (>= 1) */
+  int max_w, max_h;                   /* logical maximum size (0 = unconstrained) */
+  int resizable;                      /* 1 = resizable, 0 = fixed-size */
   int saved_normal_w, saved_normal_h; /* last normal (non-max/full/tiled) logical size */
   int pending_w, pending_h;
   int has_pending_size;
@@ -65,6 +67,9 @@ static inline void wl_state_init(WlWindowState *st, int w, int h, int min_w, int
   st->height = h;
   st->min_w = mw;
   st->min_h = mh;
+  st->max_w = 0;
+  st->max_h = 0;
+  st->resizable = 1;
   st->saved_normal_w = w;
   st->saved_normal_h = h;
   st->pending_w = 0;
@@ -98,6 +103,37 @@ static inline void wl_state_set_min_size(WlWindowState *st, int min_w, int min_h
     st->min_h = 1;
 }
 
+static inline void wl_state_set_max_size(WlWindowState *st, int max_w, int max_h) {
+  if (!st)
+    return;
+  st->max_w = max_w > 0 ? max_w : 0;
+  st->max_h = max_h > 0 ? max_h : 0;
+}
+
+static inline void wl_state_set_resizable(WlWindowState *st, int resizable) {
+  if (!st)
+    return;
+  int next = resizable ? 1 : 0;
+  if (st->resizable == next)
+    return;
+  st->resizable = next;
+  if (!next) {
+    st->min_w = st->width > 0 ? st->width : 1;
+    st->min_h = st->height > 0 ? st->height : 1;
+    st->max_w = st->min_w;
+    st->max_h = st->min_h;
+    st->is_maximized = 0;
+    st->pending_maximized = 0;
+  } else {
+    st->max_w = 0;
+    st->max_h = 0;
+    if (st->min_w >= st->width)
+      st->min_w = st->width < 320 ? st->width : 320;
+    if (st->min_h >= st->height)
+      st->min_h = st->height < 240 ? st->height : 240;
+  }
+}
+
 static inline void wl_state_save_normal_if_unconstrained(WlWindowState *st) {
   if (!st)
     return;
@@ -128,6 +164,17 @@ static inline void wl_state_on_toplevel_configure(WlWindowState *st, int32_t cfg
     }
   }
 
+  if (!st->resizable) {
+    st->pending_w = st->width;
+    st->pending_h = st->height;
+    st->has_pending_size = 1;
+    st->pending_maximized = 0;
+    st->pending_fullscreen = full;
+    st->pending_tiled = 0;
+    st->pending_resizing = 0;
+    return;
+  }
+
   int was_constrained = st->is_maximized || st->is_fullscreen || st->is_tiled;
   int now_constrained = maxd || full || tiled;
 
@@ -144,6 +191,10 @@ static inline void wl_state_on_toplevel_configure(WlWindowState *st, int32_t cfg
         nw = st->min_w;
       if (nh < st->min_h)
         nh = st->min_h;
+      if (st->max_w > 0 && nw > st->max_w)
+        nw = st->max_w;
+      if (st->max_h > 0 && nh > st->max_h)
+        nh = st->max_h;
       st->saved_normal_w = nw;
       st->saved_normal_h = nh;
     }

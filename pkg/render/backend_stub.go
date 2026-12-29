@@ -41,6 +41,8 @@ func (b *Backend) SetAppID(appID string)                       {}
 func (b *Backend) SetWindowIcon(w, h int, rgba []byte)         {}
 func (b *Backend) SetWindowTitle(title string)                 {}
 func (b *Backend) SetMinSize(minW, minH int)                   {}
+func (b *Backend) SetMaxSize(maxW, maxH int)                   {}
+func (b *Backend) SetResizable(resizable bool)                 {}
 func (b *Backend) ClipboardSet(s string)                       {}
 func (b *Backend) ClipboardGet() string                        { return "" }
 func (b *Backend) DndTake() string                             { return "" }

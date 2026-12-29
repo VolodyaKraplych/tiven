@@ -29,6 +29,11 @@ type Config struct {
 	AppIconName    string // optional registered SVG icon name for CSD WindowBar emblem
 	Width          int
 	Height         int
+	FixedSize      bool
+	MinWidth       int
+	MinHeight      int
+	MaxWidth       int
+	MaxHeight      int
 	Backend        string // "auto", "wayland-shm", "wayland-egl", "wayland-vk", "x11-shm", "headless"
 	Decor          DecorMode
 	Threads        int
@@ -262,6 +267,54 @@ func (c *Context) ContentRect(pad float32) Rect {
 // Automatically uses native OS SSD titlebars when supported, and falls back to a draggable,
 // resizable CSD WindowBar (e.g. on GNOME Wayland), Tab/Shift+Tab focus rings, live Flex Inspector,
 // and multi-window dialogs.
+func resolveOpenOptions(cfg Config, backend string) render.OpenOptions {
+	title := cfg.Title
+	if title == "" {
+		title = "tiven"
+	}
+	w := cfg.Width
+	if w <= 0 {
+		w = 900
+	}
+	h := cfg.Height
+	if h <= 0 {
+		h = 600
+	}
+	threads := cfg.Threads
+	if threads <= 0 {
+		threads = min(runtime.NumCPU(), 8)
+	}
+	opts := render.OpenOptions{
+		Backend: backend,
+		Width:   w,
+		Height:  h,
+		Title:   title,
+		Threads: threads,
+		VSync:   cfg.VSync,
+		Decor:   cfg.Decor,
+	}
+	if cfg.FixedSize {
+		opts.Resizable = false
+		opts.MinWidth = w
+		opts.MinHeight = h
+		opts.MaxWidth = w
+		opts.MaxHeight = h
+	} else {
+		opts.Resizable = true
+		opts.MinWidth = cfg.MinWidth
+		opts.MinHeight = cfg.MinHeight
+		opts.MaxWidth = cfg.MaxWidth
+		opts.MaxHeight = cfg.MaxHeight
+		if opts.MinWidth > 0 && opts.MaxWidth > 0 && opts.MinWidth > opts.MaxWidth {
+			opts.MaxWidth = opts.MinWidth
+		}
+		if opts.MinHeight > 0 && opts.MaxHeight > 0 && opts.MinHeight > opts.MaxHeight {
+			opts.MaxHeight = opts.MinHeight
+		}
+	}
+	return opts
+}
+
 func Run(cfg Config, frame func(ctx *Context)) error {
 	if cfg.Title == "" {
 		cfg.Title = "tiven"
@@ -288,16 +341,7 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 	if reqBackend == "" || reqBackend == "auto" {
 		reqBackend, _ = render.DetectOptimalBackend()
 	}
-	b, err := render.Open(render.OpenOptions{
-		Backend:   reqBackend,
-		Width:     cfg.Width,
-		Height:    cfg.Height,
-		Title:     cfg.Title,
-		Threads:   cfg.Threads,
-		VSync:     cfg.VSync,
-		Resizable: true,
-		Decor:     cfg.Decor,
-	})
+	b, err := render.Open(resolveOpenOptions(cfg, reqBackend))
 	if err != nil {
 		if reqBackend == "drm" || reqBackend == "drm-kms" {
 			return fmt.Errorf("ui.Run: %w", err)
@@ -306,16 +350,7 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 			if cand == reqBackend {
 				continue
 			}
-			if b2, _ := render.Open(render.OpenOptions{
-				Backend:   cand,
-				Width:     cfg.Width,
-				Height:    cfg.Height,
-				Title:     cfg.Title,
-				Threads:   cfg.Threads,
-				VSync:     cfg.VSync,
-				Resizable: true,
-				Decor:     cfg.Decor,
-			}); b2 != nil {
+			if b2, _ := render.Open(resolveOpenOptions(cfg, cand)); b2 != nil {
 				b = b2
 				reqBackend = cand
 				break
@@ -368,7 +403,7 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 		defer render.TextureDestroy(appIconTexID)
 	}
 
-	winBar := &widgets.WindowBar{Title: cfg.Title, IconName: cfg.AppIconName, IconTexID: appIconTexID}
+	winBar := &widgets.WindowBar{Title: cfg.Title, IconName: cfg.AppIconName, IconTexID: appIconTexID, FixedSize: cfg.FixedSize}
 	focus := &core.FocusManager{}
 	insp := core.NewLayoutInspector()
 	mwm := intplatform.NewMultiWindowManager()
@@ -495,7 +530,7 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 		}
 
 		// Automatic CSD edge/corner resize + titlebar drag/min/max/close
-		resEdge, resCursor := widgets.DetectResizeEdge(float32(in.MouseX), float32(in.MouseY), ctx.Width, ctx.Height, in.IsCSD, in.IsMaximized)
+		resEdge, resCursor := winBar.DetectResizeEdge(float32(in.MouseX), float32(in.MouseY), ctx.Width, ctx.Height, in.IsCSD, in.IsMaximized)
 		setCursor(resCursor)
 		wbConsumed := false
 		if resEdge != core.EdgeNone && in.JustPressed() && in.WindowResize != nil {

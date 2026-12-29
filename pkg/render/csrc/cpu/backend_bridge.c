@@ -16,7 +16,8 @@
 
 typedef struct Win32Backend Win32Backend;
 Win32Backend *win32_backend_open(int width, int height, const char *title, int threads,
-                                 float scale_override, int decor_mode, char *err, int err_len);
+                                 float scale_override, int decor_mode, int resizable, char *err,
+                                 int err_len);
 void win32_backend_poll(Win32Backend *w, UIInputState *out);
 void win32_backend_wait(Win32Backend *w, int timeout_ms);
 void win32_backend_render(Win32Backend *w, const DrawCmd *cmds, int cmd_count,
@@ -38,12 +39,15 @@ void win32_popup_render(Win32Backend *w, const DrawCmd *cmds, int cmd_count,
                         const uint8_t *text_buf, int text_len);
 void win32_set_window_icon(Win32Backend *w, int width, int height, const uint8_t *rgba);
 void win32_set_window_title(Win32Backend *w, const char *title);
+void win32_set_min_size(Win32Backend *w, int min_w, int min_h);
+void win32_set_max_size(Win32Backend *w, int max_w, int max_h);
+void win32_set_resizable(Win32Backend *w, int resizable);
 #endif
 
 #ifdef __APPLE__
 typedef struct CocoaBackend CocoaBackend;
-CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int threads, char *err,
-                                 int err_len);
+CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int threads,
+                                 int resizable, char *err, int err_len);
 void cocoa_backend_poll(CocoaBackend *c, UIInputState *out);
 void cocoa_backend_render(CocoaBackend *c, const DrawCmd *cmds, int cmd_count,
                           const uint8_t *text_buf, int text_len, UIFrameStats *out_stats);
@@ -52,6 +56,9 @@ const char *cocoa_backend_detail(CocoaBackend *c);
 int cocoa_backend_save_ppm(CocoaBackend *c, const char *path);
 void cocoa_set_window_icon(CocoaBackend *c, int width, int height, const uint8_t *rgba);
 void cocoa_set_window_title(CocoaBackend *c, const char *title);
+void cocoa_set_min_size(CocoaBackend *c, int min_w, int min_h);
+void cocoa_set_max_size(CocoaBackend *c, int max_w, int max_h);
+void cocoa_set_resizable(CocoaBackend *c, int resizable);
 #endif
 
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -61,7 +68,7 @@ void cocoa_set_window_title(CocoaBackend *c, const char *title);
 typedef struct WaylandBackend WaylandBackend;
 WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const char *title,
                                      int threads, int vsync, float scale_override, int decor_mode,
-                                     char *err, int err_len);
+                                     int resizable, char *err, int err_len);
 void wayland_window_action(WaylandBackend *w, int action);
 void wayland_window_resize(WaylandBackend *w, int edges);
 void wayland_set_cursor(WaylandBackend *w, int cursor_shape);
@@ -88,10 +95,12 @@ void wayland_set_app_id(WaylandBackend *w, const char *app_id);
 void wayland_set_window_icon(WaylandBackend *w, int width, int height, const uint8_t *rgba);
 void wayland_set_window_title(WaylandBackend *w, const char *title);
 void wayland_set_min_size(WaylandBackend *w, int min_w, int min_h);
+void wayland_set_max_size(WaylandBackend *w, int max_w, int max_h);
+void wayland_set_resizable(WaylandBackend *w, int resizable);
 
 typedef struct X11Backend X11Backend;
-X11Backend *x11_backend_open(int width, int height, const char *title, int threads, char *err,
-                             int err_len);
+X11Backend *x11_backend_open(int width, int height, const char *title, int threads, int resizable,
+                             char *err, int err_len);
 void x11_backend_poll(X11Backend *x, UIInputState *out);
 void x11_backend_render(X11Backend *x, const DrawCmd *cmds, int cmd_count, const uint8_t *text_buf,
                         int text_len, UIFrameStats *out_stats);
@@ -102,6 +111,8 @@ int x11_dnd_take(X11Backend *x, char *out_buf, int out_cap);
 void x11_set_window_icon(X11Backend *x, int w, int h, const uint8_t *rgba);
 void x11_set_window_title(X11Backend *x, const char *title);
 void x11_set_min_size(X11Backend *x, int min_w, int min_h);
+void x11_set_max_size(X11Backend *x, int max_w, int max_h);
+void x11_set_resizable(X11Backend *x, int resizable);
 
 typedef struct DrmBackend DrmBackend;
 DrmBackend *drm_backend_open(int req_w, int req_h, int threads, int vsync, char *err, int err_len);
@@ -261,10 +272,11 @@ struct UIBackend {
 };
 
 UIBackend *ui_open(const char *backend_name, int width, int height, const char *title, int threads,
-                   int vsync, float scale_override, int decor_mode, char *err_buf,
+                   int vsync, float scale_override, int decor_mode, int resizable, char *err_buf,
                    int err_buf_len) {
   (void)title;
   (void)vsync;
+  (void)resizable;
   UIBackend *b = (UIBackend *)calloc(1, sizeof(UIBackend));
   if (!b)
     return NULL;
@@ -277,7 +289,7 @@ UIBackend *ui_open(const char *backend_name, int width, int height, const char *
   if (strcmp(backend_name, "wayland-shm") == 0) {
     b->kind = BK_WAYLAND_SHM;
     b->impl.wl = wayland_backend_open(0, width, height, title, threads, vsync, scale_override,
-                                      decor_mode, err_buf, err_buf_len);
+                                      decor_mode, resizable, err_buf, err_buf_len);
     if (!b->impl.wl) {
       free(b);
       return NULL;
@@ -287,7 +299,7 @@ UIBackend *ui_open(const char *backend_name, int width, int height, const char *
   } else if (strcmp(backend_name, "wayland-egl") == 0) {
     b->kind = BK_WAYLAND_EGL;
     b->impl.wl = wayland_backend_open(1, width, height, title, threads, vsync, scale_override,
-                                      decor_mode, err_buf, err_buf_len);
+                                      decor_mode, resizable, err_buf, err_buf_len);
     if (!b->impl.wl) {
       free(b);
       return NULL;
@@ -297,7 +309,7 @@ UIBackend *ui_open(const char *backend_name, int width, int height, const char *
   } else if (strcmp(backend_name, "wayland-vk") == 0) {
     b->kind = BK_WAYLAND_VK;
     b->impl.wl = wayland_backend_open(2, width, height, title, threads, vsync, scale_override,
-                                      decor_mode, err_buf, err_buf_len);
+                                      decor_mode, resizable, err_buf, err_buf_len);
     if (!b->impl.wl) {
       free(b);
       return NULL;
@@ -306,7 +318,7 @@ UIBackend *ui_open(const char *backend_name, int width, int height, const char *
     return b;
   } else if (strcmp(backend_name, "x11-shm") == 0) {
     b->kind = BK_X11_SHM;
-    b->impl.x11 = x11_backend_open(width, height, title, threads, err_buf, err_buf_len);
+    b->impl.x11 = x11_backend_open(width, height, title, threads, resizable, err_buf, err_buf_len);
     if (!b->impl.x11) {
       free(b);
       return NULL;
@@ -329,7 +341,7 @@ UIBackend *ui_open(const char *backend_name, int width, int height, const char *
   if (strcmp(backend_name, "win32-gdi") == 0 || strcmp(backend_name, "win32") == 0) {
     b->kind = BK_WIN32_GDI;
     b->impl.win32 = win32_backend_open(width, height, title, threads, scale_override, decor_mode,
-                                       err_buf, err_buf_len);
+                                       resizable, err_buf, err_buf_len);
     if (!b->impl.win32) {
       free(b);
       return NULL;
@@ -342,7 +354,8 @@ UIBackend *ui_open(const char *backend_name, int width, int height, const char *
 #ifdef __APPLE__
   if (strcmp(backend_name, "cocoa") == 0 || strcmp(backend_name, "macos") == 0) {
     b->kind = BK_COCOA;
-    b->impl.cocoa = cocoa_backend_open(width, height, title, threads, err_buf, err_buf_len);
+    b->impl.cocoa =
+        cocoa_backend_open(width, height, title, threads, resizable, err_buf, err_buf_len);
     if (!b->impl.cocoa) {
       free(b);
       return NULL;
@@ -829,6 +842,63 @@ void ui_set_min_size(UIBackend *b, int min_w, int min_h) {
     wayland_set_min_size(b->impl.wl, min_w, min_h);
   } else if (b->kind == BK_X11_SHM) {
     x11_set_min_size(b->impl.x11, min_w, min_h);
+  }
+#endif
+#ifdef _WIN32
+  if (b->kind == BK_WIN32_GDI) {
+    win32_set_min_size(b->impl.win32, min_w, min_h);
+  }
+#endif
+#ifdef __APPLE__
+  if (b->kind == BK_COCOA) {
+    cocoa_set_min_size(b->impl.cocoa, min_w, min_h);
+  }
+#endif
+}
+
+void ui_set_max_size(UIBackend *b, int max_w, int max_h) {
+  (void)max_w;
+  (void)max_h;
+  if (!b)
+    return;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (b->kind == BK_WAYLAND_SHM || b->kind == BK_WAYLAND_EGL || b->kind == BK_WAYLAND_VK) {
+    wayland_set_max_size(b->impl.wl, max_w, max_h);
+  } else if (b->kind == BK_X11_SHM) {
+    x11_set_max_size(b->impl.x11, max_w, max_h);
+  }
+#endif
+#ifdef _WIN32
+  if (b->kind == BK_WIN32_GDI) {
+    win32_set_max_size(b->impl.win32, max_w, max_h);
+  }
+#endif
+#ifdef __APPLE__
+  if (b->kind == BK_COCOA) {
+    cocoa_set_max_size(b->impl.cocoa, max_w, max_h);
+  }
+#endif
+}
+
+void ui_set_resizable(UIBackend *b, int resizable) {
+  (void)resizable;
+  if (!b)
+    return;
+#if defined(__linux__) && !defined(__ANDROID__)
+  if (b->kind == BK_WAYLAND_SHM || b->kind == BK_WAYLAND_EGL || b->kind == BK_WAYLAND_VK) {
+    wayland_set_resizable(b->impl.wl, resizable);
+  } else if (b->kind == BK_X11_SHM) {
+    x11_set_resizable(b->impl.x11, resizable);
+  }
+#endif
+#ifdef _WIN32
+  if (b->kind == BK_WIN32_GDI) {
+    win32_set_resizable(b->impl.win32, resizable);
+  }
+#endif
+#ifdef __APPLE__
+  if (b->kind == BK_COCOA) {
+    cocoa_set_resizable(b->impl.cocoa, resizable);
   }
 #endif
 }

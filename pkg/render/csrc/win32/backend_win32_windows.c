@@ -25,6 +25,9 @@ typedef struct Win32Backend {
   CpuRenderer *cpu;
   int width, height;  /* logical DIP */
   int phys_w, phys_h; /* physical px */
+  int min_w, min_h;
+  int max_w, max_h;
+  int resizable;
   float scale;
   float scale_override;
   int decor_mode;
@@ -116,6 +119,18 @@ static LRESULT CALLBACK win32_popup_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPAR
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void win32_client_to_window_size(Win32Backend *w, int log_w, int log_h, LONG *out_w,
+                                        LONG *out_h) {
+  float sc = w->scale > 0.1f ? w->scale : 1.0f;
+  RECT rc = {0, 0, (LONG)roundf((float)log_w * sc), (LONG)roundf((float)log_h * sc)};
+  if (!w->is_csd && w->hwnd) {
+    DWORD style = (DWORD)GetWindowLongPtrW(w->hwnd, GWL_STYLE);
+    AdjustWindowRect(&rc, style, FALSE);
+  }
+  *out_w = rc.right - rc.left;
+  *out_h = rc.bottom - rc.top;
+}
+
 static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   Win32Backend *w = (Win32Backend *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
   if (!w)
@@ -125,6 +140,30 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
   case WM_DESTROY:
     w->should_close = 1;
     return 0;
+  case WM_GETMINMAXINFO: {
+    MINMAXINFO *mmi = (MINMAXINFO *)lp;
+    int mw = w->resizable ? w->min_w : w->width;
+    int mh = w->resizable ? w->min_h : w->height;
+    int xw = w->resizable ? w->max_w : w->width;
+    int xh = w->resizable ? w->max_h : w->height;
+    if (mw > 0 || mh > 0) {
+      LONG fw = 0, fh = 0;
+      win32_client_to_window_size(w, mw > 0 ? mw : 1, mh > 0 ? mh : 1, &fw, &fh);
+      if (mw > 0)
+        mmi->ptMinTrackSize.x = fw;
+      if (mh > 0)
+        mmi->ptMinTrackSize.y = fh;
+    }
+    if (xw > 0 || xh > 0) {
+      LONG fw = 0, fh = 0;
+      win32_client_to_window_size(w, xw > 0 ? xw : 1, xh > 0 ? xh : 1, &fw, &fh);
+      if (xw > 0)
+        mmi->ptMaxTrackSize.x = fw;
+      if (xh > 0)
+        mmi->ptMaxTrackSize.y = fh;
+    }
+    return 0;
+  }
   case WM_ERASEBKGND:
     return 1; /* prevent white GDI flicker on resize */
   case WM_PAINT: {
@@ -288,7 +327,8 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 Win32Backend *win32_backend_open(int width, int height, const char *title, int threads,
-                                 float scale_override, int decor_mode, char *err, int err_len) {
+                                 float scale_override, int decor_mode, int resizable, char *err,
+                                 int err_len) {
   win32_enable_dpi_awareness();
 
   HINSTANCE hinst = GetModuleHandleW(NULL);
@@ -313,13 +353,14 @@ Win32Backend *win32_backend_open(int width, int height, const char *title, int t
     return NULL;
   w->width = width;
   w->height = height;
+  w->resizable = resizable ? 1 : 0;
   w->scale_override = scale_override;
   w->decor_mode = decor_mode;
   w->is_csd = (decor_mode == UI_DECOR_CSD) ? 1 : 0;
   w->threads = threads > 0 ? threads : 4;
   w->cur_handle = LoadCursorW(NULL, IDC_ARROW);
 
-  wchar_t wtitle[160] = L"UI Engine v22";
+  wchar_t wtitle[160] = L"tiven";
   if (title)
     MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 160);
 
@@ -327,6 +368,9 @@ Win32Backend *win32_backend_open(int width, int height, const char *title, int t
       w->is_csd
           ? (WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_VISIBLE)
           : (WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+  if (!w->resizable) {
+    style &= ~(DWORD)(WS_THICKFRAME | WS_MAXIMIZEBOX);
+  }
 
   RECT rc = {0, 0, width, height};
   if (!w->is_csd)
@@ -478,6 +522,8 @@ void win32_window_action(Win32Backend *w, int action) {
     ShowWindow(w->hwnd, SW_MINIMIZE);
     break;
   case UI_WIN_TOGGLE_MAX:
+    if (!w->resizable)
+      break;
     ShowWindow(w->hwnd, IsZoomed(w->hwnd) ? SW_RESTORE : SW_MAXIMIZE);
     break;
   case UI_WIN_CLOSE:
@@ -488,7 +534,7 @@ void win32_window_action(Win32Backend *w, int action) {
 }
 
 void win32_window_resize(Win32Backend *w, int edges) {
-  if (!w || !w->hwnd || edges == UI_EDGE_NONE)
+  if (!w || !w->hwnd || edges == UI_EDGE_NONE || !w->resizable)
     return;
   WPARAM dir = 0;
   switch (edges) {
@@ -753,5 +799,36 @@ void win32_set_window_title(Win32Backend *w, const char *title) {
   if (MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 256) > 0) {
     SetWindowTextW(w->hwnd, wtitle);
   }
+}
+
+void win32_set_min_size(Win32Backend *w, int min_w, int min_h) {
+  if (!w)
+    return;
+  w->min_w = min_w > 0 ? min_w : 0;
+  w->min_h = min_h > 0 ? min_h : 0;
+}
+
+void win32_set_max_size(Win32Backend *w, int max_w, int max_h) {
+  if (!w)
+    return;
+  w->max_w = max_w > 0 ? max_w : 0;
+  w->max_h = max_h > 0 ? max_h : 0;
+}
+
+void win32_set_resizable(Win32Backend *w, int resizable) {
+  if (!w)
+    return;
+  w->resizable = resizable ? 1 : 0;
+  if (!w->hwnd)
+    return;
+  LONG_PTR style = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
+  if (w->resizable) {
+    style |= (LONG_PTR)(WS_THICKFRAME | WS_MAXIMIZEBOX);
+  } else {
+    style &= ~(LONG_PTR)(WS_THICKFRAME | WS_MAXIMIZEBOX);
+  }
+  SetWindowLongPtrW(w->hwnd, GWL_STYLE, style);
+  SetWindowPos(w->hwnd, NULL, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 }
 #endif /* _WIN32 */

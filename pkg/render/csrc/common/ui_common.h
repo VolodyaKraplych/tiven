@@ -43,6 +43,7 @@ extern "C" {
 #define UI_MOD_SHIFT 1
 #define UI_MOD_CTRL 2
 #define UI_MOD_ALT 4
+#define UI_MOD_SUPER 8
 
 /* Window decoration modes (decor_mode in ui_open) */
 #define UI_DECOR_AUTO                                                                              \
@@ -154,7 +155,8 @@ const char *ui_detect_optimal_backend(int workload, char *reason_buf, int reason
 typedef struct UIBackend UIBackend;
 
 UIBackend *ui_open(const char *backend_name, int width, int height, const char *title, int threads,
-                   int vsync, float scale_override, int decor_mode, char *err_buf, int err_buf_len);
+                   int vsync, float scale_override, int decor_mode, int resizable, char *err_buf,
+                   int err_buf_len);
 void ui_close(UIBackend *b);
 void ui_poll(UIBackend *b, UIInputState *out_input);
 int ui_frame_ready(UIBackend *b);
@@ -190,6 +192,8 @@ void ui_set_app_id(UIBackend *b, const char *app_id);
 void ui_set_window_icon(UIBackend *b, int w, int h, const uint8_t *rgba);
 void ui_set_window_title(UIBackend *b, const char *title);
 void ui_set_min_size(UIBackend *b, int min_w, int min_h);
+void ui_set_max_size(UIBackend *b, int max_w, int max_h);
+void ui_set_resizable(UIBackend *b, int resizable);
 
 #ifdef __cplusplus
 }

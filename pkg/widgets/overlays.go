@@ -57,7 +57,16 @@ type WindowBar struct {
 	Title         string
 	IconName      string
 	IconTexID     uint32
+	FixedSize     bool
 	lastClickTime time.Time
+}
+
+// DetectResizeEdge disables edge resize detection when FixedSize is true.
+func (wb *WindowBar) DetectResizeEdge(mx, my, w, h float32, isCSD, isMax bool) (core.ResizeEdge, core.CursorShape) {
+	if wb != nil && wb.FixedSize {
+		return core.EdgeNone, core.CursorDefault
+	}
+	return DetectResizeEdge(mx, my, w, h, isCSD, isMax)
 }
 
 func (wb *WindowBar) buttonRects(width float32) (minR, maxR, closeR core.Rect) {
@@ -65,6 +74,10 @@ func (wb *WindowBar) buttonRects(width float32) (minR, maxR, closeR core.Rect) {
 	btnH := float32(26)
 	btnY := float32(5)
 	closeR = core.Rect{X: width - btnW - 6, Y: btnY, W: btnW, H: btnH}
+	if wb.FixedSize {
+		minR = core.Rect{X: closeR.X - btnW - 4, Y: btnY, W: btnW, H: btnH}
+		return
+	}
 	maxR = core.Rect{X: closeR.X - btnW - 4, Y: btnY, W: btnW, H: btnH}
 	minR = core.Rect{X: maxR.X - btnW - 4, Y: btnY, W: btnW, H: btnH}
 	return
@@ -81,7 +94,7 @@ func (wb *WindowBar) Update(width float32, in *core.InputSnapshot) (consumed boo
 		return false, false
 	}
 	hovMin := minR.Contains(mx, my)
-	hovMax := maxR.Contains(mx, my)
+	hovMax := !wb.FixedSize && maxR.Contains(mx, my)
 	hovClose := closeR.Contains(mx, my)
 
 	if in.Clicked {
@@ -101,15 +114,17 @@ func (wb *WindowBar) Update(width float32, in *core.InputSnapshot) (consumed boo
 
 	dragArea := core.Rect{X: 0, Y: 0, W: minR.X - 4, H: WindowBarHeight}
 	if in.JustPressed() && dragArea.Contains(mx, my) {
-		now := time.Now()
-		if now.Sub(wb.lastClickTime) < 350*time.Millisecond {
-			wb.lastClickTime = time.Time{}
-			if in.WindowAction != nil {
-				in.WindowAction(core.WinToggleMax)
+		if !wb.FixedSize {
+			now := time.Now()
+			if now.Sub(wb.lastClickTime) < 350*time.Millisecond {
+				wb.lastClickTime = time.Time{}
+				if in.WindowAction != nil {
+					in.WindowAction(core.WinToggleMax)
+				}
+				return true, true
 			}
-			return true, true
+			wb.lastClickTime = now
 		}
-		wb.lastClickTime = now
 		if in.WindowAction != nil {
 			in.WindowAction(core.WinMove)
 		}
@@ -146,7 +161,7 @@ func (wb *WindowBar) Draw(u *render.UIBuilder, th *core.ThemePalette, width floa
 	minR, maxR, closeR := wb.buttonRects(width)
 	mx, my := float32(in.MouseX), float32(in.MouseY)
 	hovMin := minR.Contains(mx, my)
-	hovMax := maxR.Contains(mx, my)
+	hovMax := !wb.FixedSize && maxR.Contains(mx, my)
 	hovClose := closeR.Contains(mx, my)
 
 	// Minimize (SDF bar)
@@ -158,16 +173,18 @@ func (wb *WindowBar) Draw(u *render.UIBuilder, th *core.ThemePalette, width floa
 	u.Rect(minR.X+13, minR.Y+13, 12, 2, th.BarFg, th.BarFg, 0, 1, 0)
 
 	// Maximize / Restore (SDF outline box)
-	maxBg := th.Transparent
-	if hovMax {
-		maxBg = th.BarBtnHover
-	}
-	u.Rect(maxR.X, maxR.Y, maxR.W, maxR.H, maxBg, maxBg, 0, 6, 0)
-	if in.IsMaximized {
-		u.Rect(maxR.X+15, maxR.Y+7, 9, 9, th.Transparent, th.Transparent, th.BarFg, 1.5, 1.5)
-		u.Rect(maxR.X+12, maxR.Y+10, 9, 9, th.BarBg1, th.BarBg1, th.BarFg, 1.5, 1.5)
-	} else {
-		u.Rect(maxR.X+13, maxR.Y+8, 12, 10, th.Transparent, th.Transparent, th.BarFg, 1.5, 1.5)
+	if !wb.FixedSize {
+		maxBg := th.Transparent
+		if hovMax {
+			maxBg = th.BarBtnHover
+		}
+		u.Rect(maxR.X, maxR.Y, maxR.W, maxR.H, maxBg, maxBg, 0, 6, 0)
+		if in.IsMaximized {
+			u.Rect(maxR.X+15, maxR.Y+7, 9, 9, th.Transparent, th.Transparent, th.BarFg, 1.5, 1.5)
+			u.Rect(maxR.X+12, maxR.Y+10, 9, 9, th.BarBg1, th.BarBg1, th.BarFg, 1.5, 1.5)
+		} else {
+			u.Rect(maxR.X+13, maxR.Y+8, 12, 10, th.Transparent, th.Transparent, th.BarFg, 1.5, 1.5)
+		}
 	}
 
 	// Close button
@@ -544,7 +561,7 @@ func (md *ModalDialog) bodyLines() int {
 		return 0
 	}
 	n := 1
-	for i := 0; i < len(md.Body); i++ {
+	for i := range len(md.Body) {
 		if md.Body[i] == '\n' {
 			n++
 		}

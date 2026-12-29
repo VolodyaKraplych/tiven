@@ -26,6 +26,7 @@ import "C"
 
 import (
 	"fmt"
+	"hash/maphash"
 	"math"
 	"sync"
 	"unsafe"
@@ -110,12 +111,24 @@ func Open(opts OpenOptions) (*Backend, error) {
 	if opts.VSync {
 		vs = 1
 	}
-	ptr := C.ui_open(cn, C.int(opts.Width), C.int(opts.Height), ct, C.int(opts.Threads), vs, C.float(opts.ScaleOverride), C.int(opts.Decor), &errBuf[0], C.int(len(errBuf)))
+	res := C.int(0)
+	if opts.Resizable {
+		res = 1
+	}
+	ptr := C.ui_open(cn, C.int(opts.Width), C.int(opts.Height), ct, C.int(opts.Threads), vs, C.float(opts.ScaleOverride), C.int(opts.Decor), res, &errBuf[0], C.int(len(errBuf)))
 	if ptr == nil {
 		return nil, fmt.Errorf("render.Open(%s): %s", name, C.GoString(&errBuf[0]))
 	}
-	if opts.MinWidth > 0 || opts.MinHeight > 0 {
-		C.ui_set_min_size(ptr, C.int(opts.MinWidth), C.int(opts.MinHeight))
+	if !opts.Resizable {
+		C.ui_set_min_size(ptr, C.int(opts.Width), C.int(opts.Height))
+		C.ui_set_max_size(ptr, C.int(opts.Width), C.int(opts.Height))
+	} else {
+		if opts.MinWidth > 0 || opts.MinHeight > 0 {
+			C.ui_set_min_size(ptr, C.int(opts.MinWidth), C.int(opts.MinHeight))
+		}
+		if opts.MaxWidth > 0 || opts.MaxHeight > 0 {
+			C.ui_set_max_size(ptr, C.int(opts.MaxWidth), C.int(opts.MaxHeight))
+		}
 	}
 	b := &Backend{
 		ptr:           ptr,
@@ -218,6 +231,24 @@ func (b *Backend) SetMinSize(minW, minH int) {
 		return
 	}
 	C.ui_set_min_size(b.ptr, C.int(minW), C.int(minH))
+}
+
+func (b *Backend) SetMaxSize(maxW, maxH int) {
+	if b == nil || b.ptr == nil {
+		return
+	}
+	C.ui_set_max_size(b.ptr, C.int(maxW), C.int(maxH))
+}
+
+func (b *Backend) SetResizable(resizable bool) {
+	if b == nil || b.ptr == nil {
+		return
+	}
+	v := C.int(0)
+	if resizable {
+		v = 1
+	}
+	C.ui_set_resizable(b.ptr, v)
 }
 
 func (b *Backend) ClipboardSet(s string) {
@@ -356,24 +387,30 @@ type measureEntry struct {
 	w, h   float32
 }
 
-var measureCache [2048]measureEntry
+var (
+	measureCache    [2048]measureEntry
+	measureHashSeed = maphash.MakeSeed()
+)
 
-func fnv1aStr(s string) uint64 {
-	var h uint64 = 14695981039346656037
-	for i := 0; i < len(s); i++ {
-		h ^= uint64(s[i])
-		h *= 1099511628211
+func scaledPx(pxSize int, scale float32, maxPx int) int {
+	var physPx int
+	if scale == 1.0 {
+		physPx = pxSize
+	} else {
+		v := float32(pxSize) * scale
+		if v > 0 {
+			physPx = int(v + 0.5)
+		} else {
+			physPx = int(math.Round(float64(v)))
+		}
 	}
-	return h
-}
-
-func fnv1aBytes(b []byte) uint64 {
-	var h uint64 = 14695981039346656037
-	for i := 0; i < len(b); i++ {
-		h ^= uint64(b[i])
-		h *= 1099511628211
+	if physPx < 8 {
+		return 8
 	}
-	return h
+	if physPx > maxPx {
+		return maxPx
+	}
+	return physPx
 }
 
 // MeasureText returns logical DIP width and height with ZERO heap allocations.
@@ -386,17 +423,14 @@ func MeasureText(s string, fontID core.FontID, pxSize int, scale float32) (float
 	if n == 0 {
 		return 0, float32(pxSize)
 	}
-	physPx := int(math.Round(float64(pxSize) * float64(scale)))
-	if physPx < 8 {
-		physPx = 8
-	}
-	if physPx > 96 {
-		physPx = 96
-	}
-	hval := fnv1aStr(s)
+	physPx := scaledPx(pxSize, scale, 96)
+	hval := maphash.String(measureHashSeed, s)
 	slot := (hval ^ uint64(int(fontID)*31+physPx*131)) & 2047
 	e := &measureCache[slot]
 	if e.hash == hval && e.length == n && e.fontID == fontID && e.physPx == physPx {
+		if scale == 1.0 {
+			return e.w, e.h
+		}
 		return e.w / scale, e.h / scale
 	}
 	packed := uint64(C.ui_measure_text_packed((*C.char)(unsafe.Pointer(unsafeutil.StringDataPtr(s))), C.int(n), C.int(fontID), C.int(physPx)))
@@ -408,6 +442,9 @@ func MeasureText(s string, fontID core.FontID, pxSize int, scale float32) (float
 	e.physPx = physPx
 	e.w = w
 	e.h = h
+	if scale == 1.0 {
+		return w, h
+	}
 	return w / scale, h / scale
 }
 
@@ -421,17 +458,14 @@ func MeasureTextBytes(b []byte, fontID core.FontID, pxSize int, scale float32) (
 	if n == 0 {
 		return 0, float32(pxSize)
 	}
-	physPx := int(math.Round(float64(pxSize) * float64(scale)))
-	if physPx < 8 {
-		physPx = 8
-	}
-	if physPx > 96 {
-		physPx = 96
-	}
-	hval := fnv1aBytes(b)
+	physPx := scaledPx(pxSize, scale, 96)
+	hval := maphash.Bytes(measureHashSeed, b)
 	slot := (hval ^ uint64(int(fontID)*31+physPx*131)) & 2047
 	e := &measureCache[slot]
 	if e.hash == hval && e.length == n && e.fontID == fontID && e.physPx == physPx {
+		if scale == 1.0 {
+			return e.w, e.h
+		}
 		return e.w / scale, e.h / scale
 	}
 	packed := uint64(C.ui_measure_text_packed((*C.char)(unsafe.Pointer(&b[0])), C.int(n), C.int(fontID), C.int(physPx)))
@@ -443,6 +477,9 @@ func MeasureTextBytes(b []byte, fontID core.FontID, pxSize int, scale float32) (
 	e.physPx = physPx
 	e.w = w
 	e.h = h
+	if scale == 1.0 {
+		return w, h
+	}
 	return w / scale, h / scale
 }
 

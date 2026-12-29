@@ -597,7 +597,7 @@ func (d *DevToolsOverlay) Draw(u *render.UIBuilder, th *core.ThemePalette, w, h 
 	var minMs, maxMs, sumMs float32
 	if d.filled > 0 {
 		minMs = 9999
-		for i := 0; i < d.filled; i++ {
+		for i := range d.filled {
 			v := d.frameMs[i]
 			if v < minMs {
 				minMs = v

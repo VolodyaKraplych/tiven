@@ -98,11 +98,11 @@ func (rt *RichText) BlockCount() int {
 func (rt *RichText) SetMarkdown(md string) {
 	rt.blocks = rt.blocks[:0]
 	rt.lastWrapW = 0
-	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	inCode := false
 	var codeBuf []string
 
-	for _, raw := range lines {
+	for raw := range strings.SplitSeq(md, "\n") {
+		raw = strings.TrimSuffix(raw, "\r")
 		trim := strings.TrimSpace(raw)
 		if strings.HasPrefix(trim, "```") {
 			if inCode {

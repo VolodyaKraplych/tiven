@@ -14,6 +14,7 @@ type DialogOptions struct {
 	Height        int
 	Threads       int
 	VSync         bool
+	FixedSize     bool
 	ScaleOverride float32
 	Decor         core.DecorMode
 	OnUpdate      func(w *SecondaryWindow, in *core.InputSnapshot) (redraw bool)
@@ -71,6 +72,7 @@ func (m *MultiWindowManager) OpenDialog(opts DialogOptions) (*SecondaryWindow, e
 		Title:         opts.Title,
 		Threads:       threads,
 		VSync:         opts.VSync,
+		Resizable:     !opts.FixedSize,
 		ScaleOverride: opts.ScaleOverride,
 		Decor:         opts.Decor,
 	})
@@ -82,6 +84,7 @@ func (m *MultiWindowManager) OpenDialog(opts DialogOptions) (*SecondaryWindow, e
 			Title:         opts.Title,
 			Threads:       threads,
 			VSync:         opts.VSync,
+			Resizable:     !opts.FixedSize,
 			ScaleOverride: opts.ScaleOverride,
 			Decor:         opts.Decor,
 		})

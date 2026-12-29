@@ -78,6 +78,37 @@ func TestWlStateMinSizeClampAndZeroGuards(t *testing.T) {
 	}
 }
 
+func TestWlStateMaxSizeClampAndFixedSize(t *testing.T) {
+	h := newWlStateHarness(800, 600, 400, 300, testDecorAut, 0)
+	h.setMaxSize(1024, 768)
+
+	// Resizing larger than max_size clamps to 1024x768.
+	s := h.configure(1600, 1200, testWlResize)
+	if s.geomW != 1024 || s.geomH != 768 {
+		t.Fatalf("max clamp got %dx%d, want 1024x768", s.geomW, s.geomH)
+	}
+
+	// Clearing max size allows larger configure again.
+	h.setMaxSize(0, 0)
+	s = h.configure(1400, 900, testWlResize)
+	if s.geomW != 1400 || s.geomH != 900 {
+		t.Fatalf("unconstrained got %dx%d, want 1400x900", s.geomW, s.geomH)
+	}
+
+	// Locking resizable=false pins min == max == current size and blocks maximize/resize.
+	h.setResizable(false)
+	s = h.configure(1920, 1080, testWlMax)
+	if s.resizable || s.isMaximized {
+		t.Fatalf("fixed-size expected resizable=false isMaximized=false, got resizable=%v max=%v", s.resizable, s.isMaximized)
+	}
+	if s.minW != 1400 || s.maxW != 1400 || s.minH != 900 || s.maxH != 900 {
+		t.Fatalf("fixed-size bounds got min=%dx%d max=%dx%d, want 1400x900", s.minW, s.minH, s.maxW, s.maxH)
+	}
+	if s.geomW != 1400 || s.geomH != 900 {
+		t.Fatalf("fixed-size configure mutated geometry to %dx%d, want 1400x900", s.geomW, s.geomH)
+	}
+}
+
 func TestWlStateDecorationAndScaleGeometry(t *testing.T) {
 	h := newWlStateHarness(1000, 600, 320, 240, testDecorAut, 0)
 

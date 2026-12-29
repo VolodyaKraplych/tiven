@@ -12,6 +12,9 @@ import "C"
 type wlStateSnapshot struct {
 	geomW, geomH  int
 	width, height int
+	minW, minH    int
+	maxW, maxH    int
+	resizable     bool
 	savedNormalW  int
 	savedNormalH  int
 	isMaximized   bool
@@ -58,6 +61,18 @@ func (h *wlStateHarness) setScale(scale120 uint32, scale float32) {
 	h.st.scale = C.float(scale)
 }
 
+func (h *wlStateHarness) setMaxSize(maxW, maxH int) {
+	C.wl_state_set_max_size(&h.st, C.int(maxW), C.int(maxH))
+}
+
+func (h *wlStateHarness) setResizable(resizable bool) {
+	v := C.int(0)
+	if resizable {
+		v = 1
+	}
+	C.wl_state_set_resizable(&h.st, v)
+}
+
 func (h *wlStateHarness) snap(gw, gh int) wlStateSnapshot {
 	var pw, ph C.int
 	C.wl_state_phys_dims(&h.st, &pw, &ph)
@@ -66,6 +81,11 @@ func (h *wlStateHarness) snap(gw, gh int) wlStateSnapshot {
 		geomH:        gh,
 		width:        int(h.st.width),
 		height:       int(h.st.height),
+		minW:         int(h.st.min_w),
+		minH:         int(h.st.min_h),
+		maxW:         int(h.st.max_w),
+		maxH:         int(h.st.max_h),
+		resizable:    h.st.resizable != 0,
 		savedNormalW: int(h.st.saved_normal_w),
 		savedNormalH: int(h.st.saved_normal_h),
 		isMaximized:  h.st.is_maximized != 0,

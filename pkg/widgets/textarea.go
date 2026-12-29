@@ -2,6 +2,7 @@ package widgets
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -252,7 +253,7 @@ func sanitizeMultilineRunes(s string) []rune {
 
 func (ta *TextArea) insertRunes(added []rune) {
 	ta.deleteSelection()
-	tail := append([]rune{}, ta.Runes[ta.Cursor:]...)
+	tail := slices.Clone(ta.Runes[ta.Cursor:])
 	ta.Runes = append(ta.Runes[:ta.Cursor], added...)
 	ta.Runes = append(ta.Runes, tail...)
 	ta.Cursor += len(added)

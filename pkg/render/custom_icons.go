@@ -10,6 +10,7 @@ import (
 	_ "image/png"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -37,8 +38,9 @@ func RegisterSVGIconViewBox(name, pathData string, vbW, vbH float32) {
 	}
 	p := ParseSVGPath(pathData)
 	svgIconMu.Lock()
-	initSVGIconsLocked()
-	compiledSVGIcons[name] = svgIconEntry{path: p, vbW: vbW, vbH: vbH}
+	next := maps.Clone(initSVGIconsLocked())
+	next[name] = svgIconEntry{path: p, vbW: vbW, vbH: vbH}
+	compiledSVGIcons.Store(&next)
 	svgIconMu.Unlock()
 }
 
@@ -142,8 +144,9 @@ func RegisterSVGIconBytes(name string, svg []byte) error {
 		return fmt.Errorf("render: SVG %q contains no drawable geometry", name)
 	}
 	svgIconMu.Lock()
-	initSVGIconsLocked()
-	compiledSVGIcons[name] = svgIconEntry{path: combined, vbW: vbW, vbH: vbH}
+	next := maps.Clone(initSVGIconsLocked())
+	next[name] = svgIconEntry{path: combined, vbW: vbW, vbH: vbH}
+	compiledSVGIcons.Store(&next)
 	svgIconMu.Unlock()
 	return nil
 }

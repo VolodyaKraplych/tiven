@@ -630,7 +630,7 @@ static void request_frame_callback(WaylandBackend *w) {
 
 WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const char *title,
                                      int threads, int vsync, float scale_override, int decor_mode,
-                                     char *err, int err_len) {
+                                     int resizable, char *err, int err_len) {
   signal(SIGPIPE, SIG_IGN);
   WaylandBackend *w = (WaylandBackend *)calloc(1, sizeof(WaylandBackend));
   if (!w)
@@ -639,6 +639,9 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
   w->use_egl = (use_egl == 1) ? 1 : 0;
   w->vsync = vsync;
   wl_state_init(&w->st, width, height, 0, 0, decor_mode, scale_override);
+  if (!resizable) {
+    wl_state_set_resizable(&w->st, 0);
+  }
   w->width = w->st.width;
   w->height = w->st.height;
   w->saved_normal_w = w->st.saved_normal_w;
@@ -769,6 +772,10 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
   w->wl_proxy_marshal_flags(w->xdg_toplevel, 3, NULL, 1, 0, "tiven");
   w->wl_proxy_marshal_flags(w->xdg_toplevel, 8 /* set_min_size */, NULL, 1, 0, (int32_t)w->st.min_w,
                             (int32_t)w->st.min_h);
+  if (w->st.max_w > 0 || w->st.max_h > 0) {
+    w->wl_proxy_marshal_flags(w->xdg_toplevel, 7 /* set_max_size */, NULL, 1, 0,
+                              (int32_t)w->st.max_w, (int32_t)w->st.max_h);
+  }
   if (w->decor_mgr) {
     w->toplevel_decor =
         w->wl_proxy_marshal_flags(w->decor_mgr, 1 /* get_toplevel_decoration */,

@@ -14,6 +14,8 @@ type OpenOptions struct {
 	Height        int
 	MinWidth      int
 	MinHeight     int
+	MaxWidth      int
+	MaxHeight     int
 	Title         string
 	Threads       int
 	VSync         bool

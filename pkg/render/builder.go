@@ -1,8 +1,6 @@
 package render
 
 import (
-	"math"
-
 	"github.com/VolodyaKraplych/tiven/pkg/core"
 )
 
@@ -132,17 +130,43 @@ func (u *UIBuilder) TextBuf() []byte {
 	return u.textBuf
 }
 
+func clampScaledPx(pxSize int, scale float32, maxPx float32) float32 {
+	var physPx float32
+	if scale == 1.0 {
+		physPx = float32(pxSize)
+	} else {
+		v := float32(pxSize) * scale
+		if v > 0 {
+			physPx = float32(int(v + 0.5))
+		} else {
+			physPx = float32(int(v - 0.5))
+		}
+	}
+	if physPx < 8 {
+		return 8
+	}
+	if physPx > maxPx {
+		return maxPx
+	}
+	return physPx
+}
+
 func (u *UIBuilder) Rect(x, y, w, h float32, c1, c2, border uint32, radius, borderW float32) {
 	s := u.Scale
+	if u.opacityDepth != 0 {
+		c1 = u.applyOpacity(c1)
+		c2 = u.applyOpacity(c2)
+		border = u.applyOpacity(border)
+	}
 	u.cmds = append(u.cmds, DrawCmd{
 		Kind:        cmdRect,
 		X:           x * s,
 		Y:           y * s,
 		W:           w * s,
 		H:           h * s,
-		Color:       u.applyOpacity(c1),
-		Color2:      u.applyOpacity(c2),
-		BorderColor: u.applyOpacity(border),
+		Color:       c1,
+		Color2:      c2,
+		BorderColor: border,
 		Radius:      radius * s,
 		BorderW:     borderW * s,
 	})
@@ -176,22 +200,19 @@ func (u *UIBuilder) Text(x, y float32, fontID core.FontID, pxSize int, color cor
 	if len(s) == 0 {
 		return
 	}
-	physPx := float32(math.Round(float64(pxSize) * float64(u.Scale)))
-	if physPx < 8 {
-		physPx = 8
-	}
-	if physPx > 96 {
-		physPx = 96
-	}
+	physPx := clampScaledPx(pxSize, u.Scale, 96)
 	off := uint32(len(u.textBuf))
 	u.textBuf = append(u.textBuf, s...)
+	if u.opacityDepth != 0 {
+		color = u.applyOpacity(color)
+	}
 	u.cmds = append(u.cmds, DrawCmd{
 		Kind:        cmdText,
 		X:           x * u.Scale,
 		Y:           y * u.Scale,
 		W:           physPx,
 		H:           float32(fontID),
-		Color:       u.applyOpacity(color),
+		Color:       color,
 		Color2:      off,
 		BorderColor: uint32(len(s)),
 	})
@@ -201,22 +222,19 @@ func (u *UIBuilder) TextBytes(x, y float32, fontID core.FontID, pxSize int, colo
 	if len(b) == 0 {
 		return
 	}
-	physPx := float32(math.Round(float64(pxSize) * float64(u.Scale)))
-	if physPx < 8 {
-		physPx = 8
-	}
-	if physPx > 96 {
-		physPx = 96
-	}
+	physPx := clampScaledPx(pxSize, u.Scale, 96)
 	off := uint32(len(u.textBuf))
 	u.textBuf = append(u.textBuf, b...)
+	if u.opacityDepth != 0 {
+		color = u.applyOpacity(color)
+	}
 	u.cmds = append(u.cmds, DrawCmd{
 		Kind:        cmdText,
 		X:           x * u.Scale,
 		Y:           y * u.Scale,
 		W:           physPx,
 		H:           float32(fontID),
-		Color:       u.applyOpacity(color),
+		Color:       color,
 		Color2:      off,
 		BorderColor: uint32(len(b)),
 	})
@@ -297,22 +315,19 @@ func (u *UIBuilder) TextSDF(x, y float32, fontID core.FontID, pxSize int, color 
 	if len(s) == 0 {
 		return
 	}
-	physPx := float32(math.Round(float64(pxSize) * float64(u.Scale)))
-	if physPx < 8 {
-		physPx = 8
-	}
-	if physPx > 144 {
-		physPx = 144
-	}
+	physPx := clampScaledPx(pxSize, u.Scale, 144)
 	off := uint32(len(u.textBuf))
 	u.textBuf = append(u.textBuf, s...)
+	if u.opacityDepth != 0 {
+		color = u.applyOpacity(color)
+	}
 	u.cmds = append(u.cmds, DrawCmd{
 		Kind:        cmdTextSDF,
 		X:           x * u.Scale,
 		Y:           y * u.Scale,
 		W:           physPx,
 		H:           float32(fontID),
-		Color:       u.applyOpacity(color),
+		Color:       color,
 		Color2:      off,
 		BorderColor: uint32(len(s)),
 	})
@@ -339,15 +354,20 @@ func (u *UIBuilder) Shadow(x, y, w, h, radius, blur float32, color uint32) {
 // Glass draws a translucent rounded panel with a top highlight and border.
 func (u *UIBuilder) Glass(x, y, w, h float32, tint, sheen, border uint32, radius, borderW float32) {
 	s := u.Scale
+	if u.opacityDepth != 0 {
+		tint = u.applyOpacity(tint)
+		sheen = u.applyOpacity(sheen)
+		border = u.applyOpacity(border)
+	}
 	u.cmds = append(u.cmds, DrawCmd{
 		Kind:        cmdGlass,
 		X:           x * s,
 		Y:           y * s,
 		W:           w * s,
 		H:           h * s,
-		Color:       u.applyOpacity(tint),
-		Color2:      u.applyOpacity(sheen),
-		BorderColor: u.applyOpacity(border),
+		Color:       tint,
+		Color2:      sheen,
+		BorderColor: border,
 		Radius:      radius * s,
 		BorderW:     borderW * s,
 	})

@@ -144,7 +144,7 @@ func (cp *CommandPalette) Update(winW, winH float32, in *core.InputSnapshot) (co
 	y := pr.Y + 58
 	newHover := -1
 	maxRows := min(len(cp.filtered), 8)
-	for i := 0; i < maxRows; i++ {
+	for i := range maxRows {
 		rr := core.Rect{X: pr.X + 10, Y: y, W: pr.W - 20, H: 34}
 		if rr.Contains(float32(in.MouseX), float32(in.MouseY)) {
 			newHover = i
@@ -197,7 +197,7 @@ func (cp *CommandPalette) Draw(u *render.UIBuilder, th *core.ThemePalette, winW,
 	}
 	y := pr.Y + 58
 	maxRows := min(len(cp.filtered), 8)
-	for i := 0; i < maxRows; i++ {
+	for i := range maxRows {
 		cmd := cp.Commands[cp.filtered[i]]
 		rr := core.Rect{X: pr.X + 10, Y: y, W: pr.W - 20, H: 34}
 		sel := i == cp.Selected

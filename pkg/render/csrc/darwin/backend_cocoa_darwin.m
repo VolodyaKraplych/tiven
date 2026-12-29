@@ -2,6 +2,8 @@
 #ifdef __APPLE__
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <ctype.h>
+#include <float.h>
 #include "../common/ui_common.h"
 
 typedef struct CocoaBackend {
@@ -9,6 +11,7 @@ typedef struct CocoaBackend {
   NSView *view;
   CpuRenderer *cpu;
   int width, height;
+  int resizable;
   float scale;
   int mouse_x, mouse_y, mouse_down, clicked, right_clicked, scroll_y;
   int key_pressed, mods, text_len, should_close, resized;
@@ -16,14 +19,17 @@ typedef struct CocoaBackend {
   char detail[128];
 } CocoaBackend;
 
-CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int threads, char *err,
-                                 int err_len) {
+CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int threads,
+                                 int resizable, char *err, int err_len) {
   @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSRect rect = NSMakeRect(100, 100, width, height);
-    NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    NSWindowStyleMask mask =
+        NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+    if (resizable) {
+      mask |= NSWindowStyleMaskResizable;
+    }
     NSWindow *win = [[NSWindow alloc] initWithContentRect:rect
                                                 styleMask:mask
                                                   backing:NSBackingStoreBuffered
@@ -41,6 +47,7 @@ CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int t
     c->view = [win contentView];
     c->width = width;
     c->height = height;
+    c->resizable = resizable ? 1 : 0;
     c->scale = (float)[win backingScaleFactor];
     if (c->scale < 1.0f)
       c->scale = 1.0f;
@@ -74,6 +81,18 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
       } else if (t == NSEventTypeScrollWheel) {
         c->scroll_y += (int)[ev scrollingDeltaY];
       } else if (t == NSEventTypeKeyDown) {
+        NSEventModifierFlags flags = [ev modifierFlags];
+        int mods = 0;
+        if (flags & NSEventModifierFlagShift)
+          mods |= UI_MOD_SHIFT;
+        if (flags & NSEventModifierFlagControl)
+          mods |= UI_MOD_CTRL;
+        if (flags & NSEventModifierFlagOption)
+          mods |= UI_MOD_ALT;
+        if (flags & NSEventModifierFlagCommand)
+          mods |= UI_MOD_SUPER;
+        c->mods = mods;
+
         unsigned short kc = [ev keyCode];
         if (kc == 53)
           c->key_pressed = 27; /* Esc */
@@ -91,15 +110,27 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
           c->key_pressed = 1003; /* Left */
         else if (kc == 124)
           c->key_pressed = 1004; /* Right */
-        NSString *chars = [ev characters];
-        if (chars && [chars length] > 0) {
-          const char *utf8 = [chars UTF8String];
-          if (utf8 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
-            size_t n = strlen(utf8);
-            if (n > sizeof(c->text_utf8))
-              n = sizeof(c->text_utf8);
-            memcpy(c->text_utf8, utf8, n);
-            c->text_len = (int)n;
+        if (mods & (UI_MOD_CTRL | UI_MOD_SUPER)) {
+          if (c->key_pressed == 0) {
+            NSString *ign = [ev charactersIgnoringModifiers];
+            if (ign && [ign length] == 1) {
+              unichar uch = [ign characterAtIndex:0];
+              if (uch >= 0x20 && uch < 0x7F) {
+                c->key_pressed = tolower((unsigned char)uch);
+              }
+            }
+          }
+        } else {
+          NSString *chars = [ev characters];
+          if (chars && [chars length] > 0) {
+            const char *utf8 = [chars UTF8String];
+            if (utf8 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
+              size_t n = strlen(utf8);
+              if (n > sizeof(c->text_utf8))
+                n = sizeof(c->text_utf8);
+              memcpy(c->text_utf8, utf8, n);
+              c->text_len = (int)n;
+            }
           }
         }
       }
@@ -207,6 +238,50 @@ void cocoa_set_window_title(CocoaBackend *c, const char *title) {
     NSString *s = [NSString stringWithUTF8String:title];
     if (s)
       [c->window setTitle:s];
+  }
+}
+
+void cocoa_set_min_size(CocoaBackend *c, int min_w, int min_h) {
+  if (!c || !c->window)
+    return;
+  @autoreleasepool {
+    CGFloat mw = min_w > 0 ? (CGFloat)min_w : 1.0;
+    CGFloat mh = min_h > 0 ? (CGFloat)min_h : 1.0;
+    NSRect frame = [c->window frameRectForContentRect:NSMakeRect(0, 0, mw, mh)];
+    [c->window setMinSize:frame.size];
+  }
+}
+
+void cocoa_set_max_size(CocoaBackend *c, int max_w, int max_h) {
+  if (!c || !c->window)
+    return;
+  @autoreleasepool {
+    if (max_w <= 0 && max_h <= 0) {
+      [c->window setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
+      return;
+    }
+    NSRect content = NSMakeRect(0, 0, 100, 100);
+    NSRect frame = [c->window frameRectForContentRect:content];
+    CGFloat dx = frame.size.width - content.size.width;
+    CGFloat dy = frame.size.height - content.size.height;
+    CGFloat xw = max_w > 0 ? (CGFloat)max_w + dx : (CGFloat)FLT_MAX;
+    CGFloat xh = max_h > 0 ? (CGFloat)max_h + dy : (CGFloat)FLT_MAX;
+    [c->window setMaxSize:NSMakeSize(xw, xh)];
+  }
+}
+
+void cocoa_set_resizable(CocoaBackend *c, int resizable) {
+  if (!c || !c->window)
+    return;
+  c->resizable = resizable ? 1 : 0;
+  @autoreleasepool {
+    NSWindowStyleMask mask = [c->window styleMask];
+    if (c->resizable) {
+      mask |= NSWindowStyleMaskResizable;
+    } else {
+      mask &= ~NSWindowStyleMaskResizable;
+    }
+    [c->window setStyleMask:mask];
   }
 }
 #endif /* __APPLE__ */

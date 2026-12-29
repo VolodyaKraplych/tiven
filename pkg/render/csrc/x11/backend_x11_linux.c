@@ -126,6 +126,7 @@ typedef union {
 #define X_ATOM_WM_NORMAL_HINTS 40
 #define X_ATOM_WM_SIZE_HINTS 41
 #define X_PMinSize (1L << 4)
+#define X_PMaxSize (1L << 5)
 #define X_PROP_REPLACE 0
 
 #define X_KeyPressMask (1L << 0)
@@ -146,6 +147,9 @@ typedef struct X11Backend {
   Visual *visual;
   int depth;
   int width, height;
+  int min_w, min_h;
+  int max_w, max_h;
+  int resizable;
   int use_shm;
   int should_close;
   int mouse_x, mouse_y, mouse_down, clicked, right_clicked, scroll_y, key_pressed, mods;
@@ -237,23 +241,74 @@ static void destroy_ximage(X11Backend *x) {
   x->img = NULL;
 }
 
-void x11_set_min_size(X11Backend *x, int min_w, int min_h) {
+static void x11_apply_size_hints(X11Backend *x) {
   if (!x || !x->dpy || !x->win || !x->XChangeProperty)
     return;
-  if (min_w < 1)
-    min_w = 1;
-  if (min_h < 1)
-    min_h = 1;
-  /* LP64 Xlib format=32 expects long[18] for XSizeHints (flags at [0], min_w/min_h at [5]/[6]). */
+  int mw = x->min_w;
+  int mh = x->min_h;
+  int xw = x->max_w;
+  int xh = x->max_h;
+  if (!x->resizable) {
+    mw = xw = x->width > 0 ? x->width : 1;
+    mh = xh = x->height > 0 ? x->height : 1;
+  }
+  /* LP64 Xlib format=32 expects long[18] for XSizeHints:
+     flags at [0], min_w/min_h at [5]/[6], max_w/max_h at [7]/[8]. */
   long hints[18];
   memset(hints, 0, sizeof(hints));
-  hints[0] = X_PMinSize;
-  hints[5] = (long)min_w;
-  hints[6] = (long)min_h;
+  if (mw > 0 || mh > 0) {
+    hints[0] |= X_PMinSize;
+    hints[5] = (long)(mw > 0 ? mw : 1);
+    hints[6] = (long)(mh > 0 ? mh : 1);
+  }
+  if (xw > 0 || xh > 0) {
+    hints[0] |= X_PMaxSize;
+    hints[7] = (long)(xw > 0 ? xw : 32767);
+    hints[8] = (long)(xh > 0 ? xh : 32767);
+  }
   x->XChangeProperty(x->dpy, x->win, (Atom)X_ATOM_WM_NORMAL_HINTS, (Atom)X_ATOM_WM_SIZE_HINTS, 32,
                      X_PROP_REPLACE, (const unsigned char *)hints, 18);
+
+  if (x->XInternAtom) {
+    Atom mwm = x->XInternAtom(x->dpy, "_MOTIF_WM_HINTS", 0);
+    if (mwm) {
+      /* flags = 1 (MWM_HINTS_FUNCTIONS); leave decorations bit unset. */
+      unsigned long mwm_hints[5] = {
+          1UL, x->resizable ? 1UL /* MWM_FUNC_ALL */ : (4UL | 8UL | 32UL) /* MOVE|MIN|CLOSE */,
+          0UL, 0UL,
+          0UL,
+      };
+      x->XChangeProperty(x->dpy, x->win, mwm, mwm, 32, X_PROP_REPLACE,
+                         (const unsigned char *)mwm_hints, 5);
+    }
+  }
   if (x->XFlush)
     x->XFlush(x->dpy);
+}
+
+void x11_set_min_size(X11Backend *x, int min_w, int min_h) {
+  if (!x)
+    return;
+  if (min_w > 0)
+    x->min_w = min_w;
+  if (min_h > 0)
+    x->min_h = min_h;
+  x11_apply_size_hints(x);
+}
+
+void x11_set_max_size(X11Backend *x, int max_w, int max_h) {
+  if (!x)
+    return;
+  x->max_w = max_w > 0 ? max_w : 0;
+  x->max_h = max_h > 0 ? max_h : 0;
+  x11_apply_size_hints(x);
+}
+
+void x11_set_resizable(X11Backend *x, int resizable) {
+  if (!x)
+    return;
+  x->resizable = resizable ? 1 : 0;
+  x11_apply_size_hints(x);
 }
 
 static int create_ximage(X11Backend *x) {
@@ -295,13 +350,18 @@ static int create_ximage(X11Backend *x) {
   return x->img ? 0 : -1;
 }
 
-X11Backend *x11_backend_open(int width, int height, const char *title, int threads, char *err,
-                             int err_len) {
+X11Backend *x11_backend_open(int width, int height, const char *title, int threads, int resizable,
+                             char *err, int err_len) {
   X11Backend *x = (X11Backend *)calloc(1, sizeof(X11Backend));
   if (!x)
     return NULL;
   x->width = width;
   x->height = height;
+  x->resizable = resizable ? 1 : 0;
+  x->min_w = width < 320 ? width : 320;
+  x->min_h = height < 240 ? height : 240;
+  x->max_w = 0;
+  x->max_h = 0;
   x->shm_info.shmid = -1;
 
   x->x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
@@ -402,11 +462,7 @@ X11Backend *x11_backend_open(int width, int height, const char *title, int threa
                   X_ExposureMask | X_KeyPressMask | X_ButtonPressMask | X_ButtonReleaseMask |
                       X_PointerMotionMask | X_StructureNotifyMask);
   x->gc = x->XCreateGC(x->dpy, x->win, 0, NULL);
-  {
-    int mw = width < 320 ? width : 320;
-    int mh = height < 240 ? height : 240;
-    x11_set_min_size(x, mw, mh);
-  }
+  x11_apply_size_hints(x);
   x->XMapWindow(x->dpy, x->win);
   x->XFlush(x->dpy);
 

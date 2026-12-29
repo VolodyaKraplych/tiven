@@ -705,7 +705,7 @@ void wayland_backend_render(WaylandBackend *w, const DrawCmd *cmds, int cmd_coun
 }
 
 void wayland_window_resize(WaylandBackend *w, int edges) {
-  if (!w || !w->xdg_toplevel || !w->seat || edges <= 0)
+  if (!w || !w->xdg_toplevel || !w->seat || edges <= 0 || !w->st.resizable)
     return;
   w->wl_proxy_marshal_flags(w->xdg_toplevel, 6 /* resize */, NULL, 1, 0, w->seat, w->last_serial,
                             (uint32_t)edges);
@@ -771,6 +771,8 @@ void wayland_window_action(WaylandBackend *w, int action) {
     w->wl_proxy_marshal_flags(w->xdg_toplevel, 13 /* set_minimized */, NULL, 1, 0);
     w->wl_display_flush(w->display);
   } else if (action == UI_WIN_TOGGLE_MAX) {
+    if (!w->st.resizable)
+      return;
     wl_state_save_normal_if_unconstrained(&w->st);
     uint32_t op = w->st.is_maximized ? 10u /* unset_maximized */ : 9u /* set_maximized */;
     w->wl_proxy_marshal_flags(w->xdg_toplevel, op, NULL, 1, 0);
@@ -785,6 +787,32 @@ void wayland_set_min_size(WaylandBackend *w, int min_w, int min_h) {
   if (w->xdg_toplevel) {
     w->wl_proxy_marshal_flags(w->xdg_toplevel, 8 /* set_min_size */, NULL, 1, 0,
                               (int32_t)w->st.min_w, (int32_t)w->st.min_h);
+    if (w->display && w->wl_display_flush)
+      w->wl_display_flush(w->display);
+  }
+}
+
+void wayland_set_max_size(WaylandBackend *w, int max_w, int max_h) {
+  if (!w)
+    return;
+  wl_state_set_max_size(&w->st, max_w, max_h);
+  if (w->xdg_toplevel) {
+    w->wl_proxy_marshal_flags(w->xdg_toplevel, 7 /* set_max_size */, NULL, 1, 0,
+                              (int32_t)w->st.max_w, (int32_t)w->st.max_h);
+    if (w->display && w->wl_display_flush)
+      w->wl_display_flush(w->display);
+  }
+}
+
+void wayland_set_resizable(WaylandBackend *w, int resizable) {
+  if (!w)
+    return;
+  wl_state_set_resizable(&w->st, resizable);
+  if (w->xdg_toplevel) {
+    w->wl_proxy_marshal_flags(w->xdg_toplevel, 8 /* set_min_size */, NULL, 1, 0,
+                              (int32_t)w->st.min_w, (int32_t)w->st.min_h);
+    w->wl_proxy_marshal_flags(w->xdg_toplevel, 7 /* set_max_size */, NULL, 1, 0,
+                              (int32_t)w->st.max_w, (int32_t)w->st.max_h);
     if (w->display && w->wl_display_flush)
       w->wl_display_flush(w->display);
   }

@@ -35,7 +35,7 @@ func NewLiveChart(maxPts int) *LiveChart {
 	th := core.ResolveTheme(nil)
 	sFrame := make([]float32, maxPts)
 	sMem := make([]float32, maxPts)
-	for i := 0; i < maxPts; i++ {
+	for i := range maxPts {
 		x := float64(i) * 0.25
 		sFrame[i] = float32(1.4 + 0.55*math.Sin(x) + 0.22*math.Cos(x*2.3))
 		sMem[i] = float32(18.5 + 1.8*math.Sin(x*0.45+0.8) + 0.4*math.Cos(x*1.4))
@@ -90,7 +90,7 @@ func (lc *LiveChart) Push(values ...float32) {
 	if lc == nil {
 		return
 	}
-	for i := 0; i < len(values) && i < len(lc.Series); i++ {
+	for i := range min(len(values), len(lc.Series)) {
 		lc.PushAt(i, values[i])
 	}
 }
@@ -150,7 +150,7 @@ func (lc *LiveChart) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 		lx += tw + 28
 	}
 
-	for g := 0; g <= 4; g++ {
+	for g := range 5 {
 		gy := plot.Y + plot.H*float32(g)/4.0
 		u.Line(plot.X, gy, plot.X+plot.W, gy, 1.0, core.WithAlpha(th.BorderSub, 0x88))
 	}
@@ -220,7 +220,7 @@ func (lc *LiveChart) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 		}
 
 		if lc.Smooth {
-			for i := 0; i < n-1; i++ {
+			for i := range n - 1 {
 				p0 := pts[i]
 				if i > 0 {
 					p0 = pts[i-1]

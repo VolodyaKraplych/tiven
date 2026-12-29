@@ -2,6 +2,7 @@ package widgets
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -230,7 +231,7 @@ func sanitizeSingleLineRunes(s string) []rune {
 
 func (ti *TextInput) insertRunes(added []rune) {
 	ti.deleteSelection()
-	tail := append([]rune{}, ti.Runes[ti.Cursor:]...)
+	tail := slices.Clone(ti.Runes[ti.Cursor:])
 	ti.Runes = append(ti.Runes[:ti.Cursor], added...)
 	ti.Runes = append(ti.Runes, tail...)
 	ti.Cursor += len(added)
