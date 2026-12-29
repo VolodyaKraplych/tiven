@@ -31,6 +31,7 @@ type TextInput struct {
 	cachedMask    bool
 	lastClickTime time.Time
 	lastClickX    int
+	history       textUndoHistory
 }
 
 func NewTextInput(placeholder string, fontSize int) *TextInput {
@@ -52,6 +53,100 @@ func (ti *TextInput) SetValue(s string) {
 	ti.SelAnchor = ti.Cursor
 	ti.ScrollX = 0
 	ti.cachedDirty = true
+	ti.history.clear()
+}
+
+func (ti *TextInput) clampSelection() {
+	n := len(ti.Runes)
+	ti.Cursor = clampTextPos(ti.Cursor, n)
+	ti.SelAnchor = clampTextPos(ti.SelAnchor, n)
+}
+
+func (ti *TextInput) ClearHistory() {
+	if ti == nil {
+		return
+	}
+	ti.history.clear()
+}
+
+func (ti *TextInput) CanUndo() bool {
+	if ti == nil {
+		return false
+	}
+	if ti.Password {
+		ti.history.clear()
+		return false
+	}
+	return ti.history.canUndo()
+}
+
+func (ti *TextInput) CanRedo() bool {
+	if ti == nil {
+		return false
+	}
+	if ti.Password {
+		ti.history.clear()
+		return false
+	}
+	return ti.history.canRedo()
+}
+
+func (ti *TextInput) Undo() bool {
+	if ti == nil {
+		return false
+	}
+	if ti.Password {
+		ti.history.clear()
+		return false
+	}
+	ti.clampSelection()
+	snap, ok := ti.history.undoStep(ti.Runes, ti.Cursor, ti.SelAnchor)
+	if !ok {
+		return false
+	}
+	ti.Runes = []rune(snap.text)
+	ti.Cursor = snap.cursor
+	ti.SelAnchor = snap.selAnchor
+	ti.clampSelection()
+	ti.cachedDirty = true
+	ti.blinkEpoch = time.Now()
+	return true
+}
+
+func (ti *TextInput) Redo() bool {
+	if ti == nil {
+		return false
+	}
+	if ti.Password {
+		ti.history.clear()
+		return false
+	}
+	ti.clampSelection()
+	snap, ok := ti.history.redoStep(ti.Runes, ti.Cursor, ti.SelAnchor)
+	if !ok {
+		return false
+	}
+	ti.Runes = []rune(snap.text)
+	ti.Cursor = snap.cursor
+	ti.SelAnchor = snap.selAnchor
+	ti.clampSelection()
+	ti.cachedDirty = true
+	ti.blinkEpoch = time.Now()
+	return true
+}
+
+func (ti *TextInput) recordEdit(kind textEditKind, now time.Time) {
+	if ti.Password {
+		return
+	}
+	ti.history.recordBeforeEdit(kind, ti.Runes, ti.Cursor, ti.SelAnchor, now)
+}
+
+func (ti *TextInput) commitEdit(kind textEditKind, now time.Time) {
+	if ti.Password {
+		return
+	}
+	ti.history.commitAfterEdit(kind, ti.Runes, ti.Cursor, now)
 }
 
 func (ti *TextInput) hasSelection() bool {
@@ -66,6 +161,7 @@ func (ti *TextInput) selRange() (int, int) {
 }
 
 func (ti *TextInput) deleteSelection() bool {
+	ti.clampSelection()
 	if !ti.hasSelection() {
 		return false
 	}
@@ -120,7 +216,7 @@ func (ti *TextInput) hitRuneIndex(localX float32, scale float32) int {
 	return bestIdx
 }
 
-func (ti *TextInput) insertSanitized(s string) bool {
+func sanitizeSingleLineRunes(s string) []rune {
 	var added []rune
 	for _, rn := range s {
 		if rn == '\n' || rn == '\r' || rn == '\t' {
@@ -129,26 +225,43 @@ func (ti *TextInput) insertSanitized(s string) bool {
 			added = append(added, rn)
 		}
 	}
-	if len(added) == 0 {
-		return false
-	}
+	return added
+}
+
+func (ti *TextInput) insertRunes(added []rune) {
 	ti.deleteSelection()
 	tail := append([]rune{}, ti.Runes[ti.Cursor:]...)
 	ti.Runes = append(ti.Runes[:ti.Cursor], added...)
 	ti.Runes = append(ti.Runes, tail...)
 	ti.Cursor += len(added)
 	ti.SelAnchor = ti.Cursor
+}
+
+func (ti *TextInput) insertSanitized(s string) bool {
+	added := sanitizeSingleLineRunes(s)
+	if len(added) == 0 {
+		return false
+	}
+	ti.insertRunes(added)
 	return true
 }
 
 // CaretRect returns the logical caret rectangle for OS IME positioning.
 func (ti *TextInput) CaretRect(r core.Rect, scale float32) core.Rect {
+	ti.clampSelection()
 	padL := float32(12)
 	cx := r.X + padL - ti.ScrollX + ti.runeX(ti.Cursor, scale)
 	return core.Rect{X: cx, Y: r.Y + 4, W: 2, H: max(r.H-8, 12)}
 }
 
 func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, redraw bool) {
+	if ti == nil || in == nil {
+		return false, false
+	}
+	ti.clampSelection()
+	if ti.Password {
+		ti.history.clear()
+	}
 	scale := in.EffectiveScale()
 	inside := r.Contains(float32(in.MouseX), float32(in.MouseY))
 	padL := float32(12)
@@ -187,12 +300,14 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 				}
 				ti.dragging = in.MouseDown
 			}
+			ti.history.breakCoalesce()
 			ti.blinkEpoch = now
 			redraw = true
 		} else if ti.Focused {
 			ti.Focused = false
 			ti.SelAnchor = ti.Cursor
 			ti.dragging = false
+			ti.history.breakCoalesce()
 			redraw = true
 		}
 	}
@@ -203,6 +318,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 			idx := ti.hitRuneIndex(localX, scale)
 			if idx != ti.Cursor {
 				ti.Cursor = idx
+				ti.history.breakCoalesce()
 				ti.blinkEpoch = time.Now()
 				redraw = true
 			}
@@ -218,6 +334,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 		}
 		ti.dragging = false
 		ti.preeditText = ""
+		ti.history.breakCoalesce()
 		return false, redraw
 	}
 	if ti.preeditText != in.PreeditUTF8 {
@@ -226,38 +343,65 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 	}
 
 	shift := (in.Mods & core.ModShift) != 0
+	alt := (in.Mods & core.ModAlt) != 0
 	ctrl := (in.Mods & core.ModCtrl) != 0
+	super := (in.Mods & core.ModSuper) != 0
+	shortcut := (ctrl || super) && !alt
+	now := time.Now()
 
 	switch in.KeyPressed {
 	case core.KeyEsc:
 		ti.Focused = false
 		ti.SelAnchor = ti.Cursor
+		ti.history.breakCoalesce()
 		return false, true
 	case core.KeyBackspace:
-		if ti.deleteSelection() {
+		if ti.hasSelection() {
+			ti.recordEdit(textEditDiscrete, now)
+			ti.deleteSelection()
+			ti.commitEdit(textEditDiscrete, now)
 			changed, redraw = true, true
 		} else if ti.Cursor > 0 {
 			if ctrl {
+				ti.recordEdit(textEditDiscrete, now)
 				prev := prevWordIndex(ti.Runes, ti.Cursor)
 				ti.Runes = append(ti.Runes[:prev], ti.Runes[ti.Cursor:]...)
 				ti.Cursor = prev
 				ti.SelAnchor = prev
+				ti.commitEdit(textEditDiscrete, now)
 			} else {
+				kind := textEditDeleteBackSpace
+				if isWordRune(ti.Runes[ti.Cursor-1]) {
+					kind = textEditDeleteBackWord
+				}
+				ti.recordEdit(kind, now)
 				ti.Runes = append(ti.Runes[:ti.Cursor-1], ti.Runes[ti.Cursor:]...)
 				ti.Cursor--
 				ti.SelAnchor = ti.Cursor
+				ti.commitEdit(kind, now)
 			}
 			changed, redraw = true, true
 		}
 	case core.KeyDelete:
-		if ti.deleteSelection() {
+		if ti.hasSelection() {
+			ti.recordEdit(textEditDiscrete, now)
+			ti.deleteSelection()
+			ti.commitEdit(textEditDiscrete, now)
 			changed, redraw = true, true
 		} else if ti.Cursor < len(ti.Runes) {
 			if ctrl {
+				ti.recordEdit(textEditDiscrete, now)
 				nxt := nextWordIndex(ti.Runes, ti.Cursor)
 				ti.Runes = append(ti.Runes[:ti.Cursor], ti.Runes[nxt:]...)
+				ti.commitEdit(textEditDiscrete, now)
 			} else {
+				kind := textEditDeleteFwdSpace
+				if isWordRune(ti.Runes[ti.Cursor]) {
+					kind = textEditDeleteFwdWord
+				}
+				ti.recordEdit(kind, now)
 				ti.Runes = append(ti.Runes[:ti.Cursor], ti.Runes[ti.Cursor+1:]...)
+				ti.commitEdit(kind, now)
 			}
 			changed, redraw = true, true
 		}
@@ -270,6 +414,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 		if !shift {
 			ti.SelAnchor = ti.Cursor
 		}
+		ti.history.breakCoalesce()
 		redraw = true
 	case core.KeyRight:
 		if ctrl {
@@ -280,27 +425,31 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 		if !shift {
 			ti.SelAnchor = ti.Cursor
 		}
+		ti.history.breakCoalesce()
 		redraw = true
 	case core.KeyHome:
 		ti.Cursor = 0
 		if !shift {
 			ti.SelAnchor = 0
 		}
+		ti.history.breakCoalesce()
 		redraw = true
 	case core.KeyEnd:
 		ti.Cursor = len(ti.Runes)
 		if !shift {
 			ti.SelAnchor = ti.Cursor
 		}
+		ti.history.breakCoalesce()
 		redraw = true
 	case 'A', 'a':
-		if ctrl {
+		if shortcut {
 			ti.SelAnchor = 0
 			ti.Cursor = len(ti.Runes)
+			ti.history.breakCoalesce()
 			redraw = true
 		}
 	case 'C', 'c':
-		if ctrl && in.ClipboardSet != nil {
+		if shortcut && in.ClipboardSet != nil {
 			if ti.hasSelection() {
 				a, b := ti.selRange()
 				in.ClipboardSet(string(ti.Runes[a:b]))
@@ -309,37 +458,66 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 			}
 		}
 	case 'X', 'x':
-		if ctrl && in.ClipboardSet != nil {
+		if shortcut && in.ClipboardSet != nil {
 			if ti.hasSelection() {
 				a, b := ti.selRange()
 				in.ClipboardSet(string(ti.Runes[a:b]))
+				ti.recordEdit(textEditDiscrete, now)
 				ti.deleteSelection()
+				ti.commitEdit(textEditDiscrete, now)
 				changed, redraw = true, true
 			} else if len(ti.Runes) > 0 {
 				in.ClipboardSet(string(ti.Runes))
+				ti.recordEdit(textEditDiscrete, now)
 				ti.Runes = ti.Runes[:0]
 				ti.Cursor = 0
 				ti.SelAnchor = 0
+				ti.commitEdit(textEditDiscrete, now)
 				changed, redraw = true, true
 			}
 		}
 	case 'V', 'v':
-		if ctrl && in.ClipboardGet != nil {
+		if shortcut && in.ClipboardGet != nil {
 			clip := strings.TrimRight(in.ClipboardGet(), "\r\n")
-			if ti.insertSanitized(clip) {
+			added := sanitizeSingleLineRunes(clip)
+			if len(added) > 0 {
+				ti.recordEdit(textEditDiscrete, now)
+				ti.insertRunes(added)
+				ti.commitEdit(textEditDiscrete, now)
+				changed, redraw = true, true
+			}
+		}
+	case 'Z', 'z':
+		if shortcut {
+			if shift {
+				if ti.Redo() {
+					changed, redraw = true, true
+				}
+			} else if ti.Undo() {
+				changed, redraw = true, true
+			}
+		}
+	case 'Y', 'y':
+		if shortcut && !shift {
+			if ti.Redo() {
 				changed, redraw = true, true
 			}
 		}
 	}
 
-	if len(in.TextUTF8) > 0 && !ctrl {
-		if ti.insertSanitized(in.TextUTF8) {
+	if len(in.TextUTF8) > 0 && !shortcut {
+		added := sanitizeSingleLineRunes(in.TextUTF8)
+		if len(added) > 0 {
+			kind := classifyInsertedRunes(added, ti.hasSelection())
+			ti.recordEdit(kind, now)
+			ti.insertRunes(added)
+			ti.commitEdit(kind, now)
 			changed, redraw = true, true
 		}
 	}
 
 	if redraw {
-		ti.blinkEpoch = time.Now()
+		ti.blinkEpoch = now
 		innerW := r.W - 24
 		cx := ti.runeX(ti.Cursor, scale)
 		if cx-ti.ScrollX > innerW-4 {
@@ -369,6 +547,10 @@ func (ti *TextInput) displayString() string {
 }
 
 func (ti *TextInput) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Rect, accent uint32) {
+	if ti == nil {
+		return
+	}
+	ti.clampSelection()
 	pal = core.ResolveTheme(pal)
 	if accent == 0 {
 		accent = pal.Accent

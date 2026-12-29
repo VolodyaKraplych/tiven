@@ -32,6 +32,7 @@ type TextArea struct {
 	lastClickTime time.Time
 	lastClickX    int
 	lastClickY    int
+	history       textUndoHistory
 }
 
 func NewTextArea(placeholder string, fontSize int) *TextArea {
@@ -53,6 +54,68 @@ func (ta *TextArea) SetValue(s string) {
 	ta.Cursor = len(ta.Runes)
 	ta.SelAnchor = ta.Cursor
 	ta.ScrollY = 0
+	ta.history.clear()
+}
+
+func (ta *TextArea) clampSelection() {
+	n := len(ta.Runes)
+	ta.Cursor = clampTextPos(ta.Cursor, n)
+	ta.SelAnchor = clampTextPos(ta.SelAnchor, n)
+}
+
+func (ta *TextArea) ClearHistory() {
+	if ta == nil {
+		return
+	}
+	ta.history.clear()
+}
+
+func (ta *TextArea) CanUndo() bool {
+	if ta == nil {
+		return false
+	}
+	return ta.history.canUndo()
+}
+
+func (ta *TextArea) CanRedo() bool {
+	if ta == nil {
+		return false
+	}
+	return ta.history.canRedo()
+}
+
+func (ta *TextArea) Undo() bool {
+	if ta == nil {
+		return false
+	}
+	ta.clampSelection()
+	snap, ok := ta.history.undoStep(ta.Runes, ta.Cursor, ta.SelAnchor)
+	if !ok {
+		return false
+	}
+	ta.Runes = []rune(snap.text)
+	ta.Cursor = snap.cursor
+	ta.SelAnchor = snap.selAnchor
+	ta.clampSelection()
+	ta.blinkEpoch = time.Now()
+	return true
+}
+
+func (ta *TextArea) Redo() bool {
+	if ta == nil {
+		return false
+	}
+	ta.clampSelection()
+	snap, ok := ta.history.redoStep(ta.Runes, ta.Cursor, ta.SelAnchor)
+	if !ok {
+		return false
+	}
+	ta.Runes = []rune(snap.text)
+	ta.Cursor = snap.cursor
+	ta.SelAnchor = snap.selAnchor
+	ta.clampSelection()
+	ta.blinkEpoch = time.Now()
+	return true
 }
 
 func (ta *TextArea) hasSelection() bool {
@@ -67,6 +130,7 @@ func (ta *TextArea) selRange() (int, int) {
 }
 
 func (ta *TextArea) deleteSelection() bool {
+	ta.clampSelection()
 	if !ta.hasSelection() {
 		return false
 	}
@@ -170,7 +234,7 @@ func (ta *TextArea) hitRuneOnLine(ln wrappedLine, localX float32, scale float32)
 	return bestIdx
 }
 
-func (ta *TextArea) InsertMultiline(s string) bool {
+func sanitizeMultilineRunes(s string) []rune {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	var added []rune
@@ -183,15 +247,25 @@ func (ta *TextArea) InsertMultiline(s string) bool {
 			added = append(added, rn)
 		}
 	}
-	if len(added) == 0 {
-		return false
-	}
+	return added
+}
+
+func (ta *TextArea) insertRunes(added []rune) {
 	ta.deleteSelection()
 	tail := append([]rune{}, ta.Runes[ta.Cursor:]...)
 	ta.Runes = append(ta.Runes[:ta.Cursor], added...)
 	ta.Runes = append(ta.Runes, tail...)
 	ta.Cursor += len(added)
 	ta.SelAnchor = ta.Cursor
+}
+
+func (ta *TextArea) InsertMultiline(s string) bool {
+	ta.clampSelection()
+	added := sanitizeMultilineRunes(s)
+	if len(added) == 0 {
+		return false
+	}
+	ta.insertRunes(added)
 	return true
 }
 
@@ -216,6 +290,10 @@ func (ta *TextArea) Stats() (linesCount, wordsCount, charsCount int) {
 }
 
 func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, redraw bool) {
+	if ta == nil || in == nil {
+		return false, false
+	}
+	ta.clampSelection()
 	scale := in.EffectiveScale()
 	inside := r.Contains(float32(in.MouseX), float32(in.MouseY))
 	padX, padY := float32(14), float32(12)
@@ -275,12 +353,14 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 				}
 				ta.dragging = true
 			}
+			ta.history.breakCoalesce()
 			ta.blinkEpoch = now
 			redraw = true
 		} else if ta.Focused {
 			ta.Focused = false
 			ta.SelAnchor = ta.Cursor
 			ta.dragging = false
+			ta.history.breakCoalesce()
 			redraw = true
 		}
 	}
@@ -290,6 +370,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 			idx := hitPoint(in.MouseX, in.MouseY)
 			if idx != ta.Cursor {
 				ta.Cursor = idx
+				ta.history.breakCoalesce()
 				ta.blinkEpoch = time.Now()
 				redraw = true
 			}
@@ -299,46 +380,75 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 	}
 
 	if !ta.Focused {
+		ta.history.breakCoalesce()
 		return false, redraw
 	}
 
 	shift := (in.Mods & core.ModShift) != 0
+	alt := (in.Mods & core.ModAlt) != 0
 	ctrl := (in.Mods & core.ModCtrl) != 0
+	super := (in.Mods & core.ModSuper) != 0
+	shortcut := (ctrl || super) && !alt
+	now := time.Now()
 
 	switch in.KeyPressed {
 	case core.KeyEsc:
 		ta.Focused = false
 		ta.SelAnchor = ta.Cursor
+		ta.history.breakCoalesce()
 		return false, true
 	case core.KeyEnter:
-		if ta.InsertMultiline("\n") {
-			changed, redraw = true, true
-		}
+		ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
+		ta.insertRunes([]rune{'\n'})
+		ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
+		changed, redraw = true, true
 	case core.KeyBackspace:
-		if ta.deleteSelection() {
+		if ta.hasSelection() {
+			ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
+			ta.deleteSelection()
+			ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
 			changed, redraw = true, true
 		} else if ta.Cursor > 0 {
 			if ctrl {
+				ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
 				prev := prevWordIndex(ta.Runes, ta.Cursor)
 				ta.Runes = append(ta.Runes[:prev], ta.Runes[ta.Cursor:]...)
 				ta.Cursor = prev
 				ta.SelAnchor = prev
+				ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
 			} else {
+				kind := textEditDeleteBackSpace
+				if isWordRune(ta.Runes[ta.Cursor-1]) {
+					kind = textEditDeleteBackWord
+				}
+				ta.history.recordBeforeEdit(kind, ta.Runes, ta.Cursor, ta.SelAnchor, now)
 				ta.Runes = append(ta.Runes[:ta.Cursor-1], ta.Runes[ta.Cursor:]...)
 				ta.Cursor--
 				ta.SelAnchor = ta.Cursor
+				ta.history.commitAfterEdit(kind, ta.Runes, ta.Cursor, now)
 			}
 			changed, redraw = true, true
 		}
 	case core.KeyDelete:
-		if ta.deleteSelection() {
+		if ta.hasSelection() {
+			ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
+			ta.deleteSelection()
+			ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
 			changed, redraw = true, true
 		} else if ta.Cursor < len(ta.Runes) {
 			if ctrl {
+				ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
 				nxt := nextWordIndex(ta.Runes, ta.Cursor)
 				ta.Runes = append(ta.Runes[:ta.Cursor], ta.Runes[nxt:]...)
+				ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
 			} else {
+				kind := textEditDeleteFwdSpace
+				if isWordRune(ta.Runes[ta.Cursor]) {
+					kind = textEditDeleteFwdWord
+				}
+				ta.history.recordBeforeEdit(kind, ta.Runes, ta.Cursor, ta.SelAnchor, now)
 				ta.Runes = append(ta.Runes[:ta.Cursor], ta.Runes[ta.Cursor+1:]...)
+				ta.history.commitAfterEdit(kind, ta.Runes, ta.Cursor, now)
 			}
 			changed, redraw = true, true
 		}
@@ -351,6 +461,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		if !shift {
 			ta.SelAnchor = ta.Cursor
 		}
+		ta.history.breakCoalesce()
 		redraw = true
 	case core.KeyRight:
 		if ctrl {
@@ -361,6 +472,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		if !shift {
 			ta.SelAnchor = ta.Cursor
 		}
+		ta.history.breakCoalesce()
 		redraw = true
 	case core.KeyUp:
 		li, cx := ta.locateCursor(lines, scale)
@@ -372,6 +484,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		if !shift {
 			ta.SelAnchor = ta.Cursor
 		}
+		ta.history.breakCoalesce()
 		redraw = true
 	case core.KeyDown:
 		li, cx := ta.locateCursor(lines, scale)
@@ -383,6 +496,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		if !shift {
 			ta.SelAnchor = ta.Cursor
 		}
+		ta.history.breakCoalesce()
 		redraw = true
 	case core.KeyHome:
 		li, _ := ta.locateCursor(lines, scale)
@@ -390,6 +504,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		if !shift {
 			ta.SelAnchor = ta.Cursor
 		}
+		ta.history.breakCoalesce()
 		redraw = true
 	case core.KeyEnd:
 		li, _ := ta.locateCursor(lines, scale)
@@ -397,15 +512,17 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		if !shift {
 			ta.SelAnchor = ta.Cursor
 		}
+		ta.history.breakCoalesce()
 		redraw = true
 	case 'A', 'a':
-		if ctrl {
+		if shortcut {
 			ta.SelAnchor = 0
 			ta.Cursor = len(ta.Runes)
+			ta.history.breakCoalesce()
 			redraw = true
 		}
 	case 'C', 'c':
-		if ctrl && in.ClipboardSet != nil {
+		if shortcut && in.ClipboardSet != nil {
 			if ta.hasSelection() {
 				a, b := ta.selRange()
 				in.ClipboardSet(string(ta.Runes[a:b]))
@@ -414,36 +531,65 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 			}
 		}
 	case 'X', 'x':
-		if ctrl && in.ClipboardSet != nil {
+		if shortcut && in.ClipboardSet != nil {
 			if ta.hasSelection() {
 				a, b := ta.selRange()
 				in.ClipboardSet(string(ta.Runes[a:b]))
+				ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
 				ta.deleteSelection()
+				ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
 				changed, redraw = true, true
 			} else if len(ta.Runes) > 0 {
 				in.ClipboardSet(string(ta.Runes))
+				ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
 				ta.Runes = ta.Runes[:0]
 				ta.Cursor = 0
 				ta.SelAnchor = 0
+				ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
 				changed, redraw = true, true
 			}
 		}
 	case 'V', 'v':
-		if ctrl && in.ClipboardGet != nil {
-			if ta.InsertMultiline(in.ClipboardGet()) {
+		if shortcut && in.ClipboardGet != nil {
+			added := sanitizeMultilineRunes(in.ClipboardGet())
+			if len(added) > 0 {
+				ta.history.recordBeforeEdit(textEditDiscrete, ta.Runes, ta.Cursor, ta.SelAnchor, now)
+				ta.insertRunes(added)
+				ta.history.commitAfterEdit(textEditDiscrete, ta.Runes, ta.Cursor, now)
+				changed, redraw = true, true
+			}
+		}
+	case 'Z', 'z':
+		if shortcut {
+			if shift {
+				if ta.Redo() {
+					changed, redraw = true, true
+				}
+			} else if ta.Undo() {
+				changed, redraw = true, true
+			}
+		}
+	case 'Y', 'y':
+		if shortcut && !shift {
+			if ta.Redo() {
 				changed, redraw = true, true
 			}
 		}
 	}
 
-	if len(in.TextUTF8) > 0 && !ctrl {
-		if ta.InsertMultiline(in.TextUTF8) {
+	if len(in.TextUTF8) > 0 && !shortcut {
+		added := sanitizeMultilineRunes(in.TextUTF8)
+		if len(added) > 0 {
+			kind := classifyInsertedRunes(added, ta.hasSelection())
+			ta.history.recordBeforeEdit(kind, ta.Runes, ta.Cursor, ta.SelAnchor, now)
+			ta.insertRunes(added)
+			ta.history.commitAfterEdit(kind, ta.Runes, ta.Cursor, now)
 			changed, redraw = true, true
 		}
 	}
 
 	if redraw {
-		ta.blinkEpoch = time.Now()
+		ta.blinkEpoch = now
 		lines = ta.wrapLines(innerW, scale)
 		li, _ := ta.locateCursor(lines, scale)
 		cy := float32(li) * ta.LineHeight
@@ -462,6 +608,10 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 }
 
 func (ta *TextArea) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Rect, accent uint32) {
+	if ta == nil {
+		return
+	}
+	ta.clampSelection()
 	pal = core.ResolveTheme(pal)
 	if accent == 0 {
 		accent = pal.Accent

@@ -36,6 +36,7 @@ const (
 	ModShift ModMask = 1
 	ModCtrl  ModMask = 2
 	ModAlt   ModMask = 4
+	ModSuper ModMask = 8
 )
 
 // Has reports whether all modifier bits in flag are set in m.

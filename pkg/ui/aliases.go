@@ -165,6 +165,7 @@ const (
 	ModShift = core.ModShift
 	ModCtrl  = core.ModCtrl
 	ModAlt   = core.ModAlt
+	ModSuper = core.ModSuper
 )
 
 // ButtonVariant selects the semantic visual style for ButtonOpt.

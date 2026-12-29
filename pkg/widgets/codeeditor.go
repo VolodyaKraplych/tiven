@@ -617,8 +617,11 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 		redraw = true
 	}
 
+	alt := (in.Mods & core.ModAlt) != 0
 	ctrl := (in.Mods & core.ModCtrl) != 0
+	super := (in.Mods & core.ModSuper) != 0
 	shift := (in.Mods & core.ModShift) != 0
+	shortcut := (ctrl || super) && !alt
 
 	// Completion popup trigger (Ctrl+Space)
 	if ctrl && (in.KeyPressed == ' ' || in.TextUTF8 == " ") {
@@ -665,8 +668,8 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 		}
 	}
 
-	// Ctrl shortcuts (A / C / X / V / Z / Y)
-	if ctrl && in.KeyPressed != 0 {
+	// Ctrl/Cmd shortcuts (A / C / X / V / Z / Y)
+	if shortcut && in.KeyPressed != 0 {
 		switch in.KeyPressed {
 		case 'a', 'A':
 			ce.AnchorLine, ce.AnchorCol = 0, 0
@@ -709,7 +712,7 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 			}
 			return false, true
 		case 'y', 'Y':
-			if ce.Redo() {
+			if !shift && ce.Redo() {
 				if ce.OnChange != nil {
 					ce.OnChange(ce.Text())
 				}
@@ -865,7 +868,7 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 		changed, redraw = true, true
 	}
 
-	if in.TextUTF8 != "" && !ctrl {
+	if in.TextUTF8 != "" && !shortcut {
 		ce.pushUndo()
 		ce.deleteSelection()
 		ce.insertText(in.TextUTF8)

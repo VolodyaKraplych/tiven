@@ -73,4 +73,14 @@ func TestWidgetsZeroValueSafety(t *testing.T) {
 	lc.Update(r, nil)
 	lc.Update(r, in)
 	lc.Draw(u, nil, r)
+
+	ti := &TextInput{}
+	ti.Update(r, nil)
+	ti.Update(r, in)
+	ti.Draw(u, nil, r, 0)
+
+	ta := &TextArea{}
+	ta.Update(r, nil)
+	ta.Update(r, in)
+	ta.Draw(u, nil, r, 0)
 }
