@@ -18,12 +18,15 @@ func DetectResizeEdge(mx, my, w, h float32, isCSD, isMax bool) (edge core.Resize
 	if !isCSD || isMax || w <= 40 || h <= 40 {
 		return core.EdgeNone, core.CursorDefault
 	}
+	if mx < 0 || my < 0 || mx > w || my > h {
+		return core.EdgeNone, core.CursorDefault
+	}
 	const edgePad = float32(7)
 	const cornerPad = float32(12)
-	left := mx >= 0 && mx < edgePad
-	right := mx <= w && mx > w-edgePad
-	top := my >= 0 && my < edgePad
-	bottom := my <= h && my > h-edgePad
+	left := mx < edgePad
+	right := mx > w-edgePad
+	top := my < edgePad
+	bottom := my > h-edgePad
 
 	// Expand corners slightly for easier diagonal grabbing
 	if my < cornerPad && mx < cornerPad {
@@ -84,12 +87,12 @@ func (wb *WindowBar) buttonRects(width float32) (minR, maxR, closeR core.Rect) {
 }
 
 func (wb *WindowBar) Update(width float32, in *core.InputSnapshot) (consumed bool, redraw bool) {
-	if !in.IsCSD {
+	if wb == nil || in == nil || !in.IsCSD {
 		return false, false
 	}
 	minR, maxR, closeR := wb.buttonRects(width)
 	mx, my := float32(in.MouseX), float32(in.MouseY)
-	inBar := my >= 0 && my < WindowBarHeight
+	inBar := mx >= 0 && mx <= width && my >= 0 && my < WindowBarHeight
 	if !inBar {
 		return false, false
 	}
@@ -134,7 +137,7 @@ func (wb *WindowBar) Update(width float32, in *core.InputSnapshot) (consumed boo
 }
 
 func (wb *WindowBar) Draw(u *render.UIBuilder, th *core.ThemePalette, width float32, in *core.InputSnapshot, accent uint32) {
-	if !in.IsCSD {
+	if wb == nil || u == nil || in == nil || !in.IsCSD {
 		return
 	}
 	th = core.ResolveTheme(th)
@@ -319,6 +322,9 @@ func (cm *ContextMenu) Show(x, y float32, items []ContextMenuItem) {
 	cm.Items = items
 	cm.hoverIdx = -1
 	cm.cachedW = 0
+	if cm.anim.Stiffness <= 0 {
+		cm.anim = core.NewSpring(0, 420, 30)
+	}
 	cm.anim.Pos = 0.0
 	cm.anim.Vel = 0.0
 	cm.anim.Target = 1.0
@@ -387,7 +393,7 @@ func (cm *ContextMenu) menuRect(winW, winH, scale float32) core.Rect {
 }
 
 func (cm *ContextMenu) Update(in *core.InputSnapshot, dt float32) (consumed bool, redraw bool) {
-	if !cm.Open {
+	if cm == nil || !cm.Open || in == nil {
 		return false, false
 	}
 	if cm.anim.Step(dt) {
@@ -533,6 +539,9 @@ func (md *ModalDialog) Show(opts ModalOptions) {
 	md.TexID = opts.TexID
 	md.OnConfirm = opts.OnConfirm
 	md.OnCancel = opts.OnCancel
+	if md.anim.Stiffness <= 0 {
+		md.anim = core.NewSpring(0, 340, 28)
+	}
 	md.anim.Pos = 0.0
 	md.anim.Vel = 0.0
 	md.anim.Target = 1.0
@@ -621,7 +630,7 @@ func (md *ModalDialog) HandleBackdrop(card core.Rect, in *core.InputSnapshot) (r
 }
 
 func (md *ModalDialog) Update(in *core.InputSnapshot, dt float32) (consumed bool, redraw bool) {
-	if !md.Open {
+	if md == nil || !md.Open || in == nil {
 		return false, false
 	}
 	if md.anim.Step(dt) {
@@ -716,14 +725,16 @@ func (md *ModalDialog) Draw(u *render.UIBuilder, pal *core.ThemePalette, winW, w
 		u.Rect(imgR.X, imgR.Y, imgR.W, imgR.H, pal.Transparent, pal.Transparent, pal.Border, 8, 1.0)
 	}
 
-	loc := i18n.Resolve(md.I18n)
 	confirmLbl := md.ConfirmLabel
-	if confirmLbl == "" {
-		confirmLbl = loc.T("dialog.confirm")
-	}
 	cancelLbl := md.CancelLabel
-	if cancelLbl == "" {
-		cancelLbl = loc.T("dialog.close")
+	if confirmLbl == "" || cancelLbl == "" {
+		loc := i18n.Resolve(md.I18n)
+		if confirmLbl == "" {
+			confirmLbl = loc.T("dialog.confirm")
+		}
+		if cancelLbl == "" {
+			cancelLbl = loc.T("dialog.close")
+		}
 	}
 	confirmBtn := core.Rect{X: card.X + card.W - 144, Y: card.Y + card.H - 48, W: 128, H: 34}
 	cancelBtn := core.Rect{X: confirmBtn.X - 108, Y: card.Y + card.H - 48, W: 98, H: 34}

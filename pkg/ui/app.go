@@ -559,9 +559,21 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 
 		if wbConsumed || devConsumed || toastConsumed {
 			savedClick := in.Clicked
+			savedRClick := in.RightClicked
+			savedScroll := in.ScrollY
+			savedKey := in.KeyPressed
+			savedText := in.TextUTF8
 			in.Clicked = false
+			in.RightClicked = false
+			in.ScrollY = 0
+			in.KeyPressed = 0
+			in.TextUTF8 = ""
 			frame(ctx)
 			in.Clicked = savedClick
+			in.RightClicked = savedRClick
+			in.ScrollY = savedScroll
+			in.KeyPressed = savedKey
+			in.TextUTF8 = savedText
 		} else {
 			frame(ctx)
 		}
@@ -655,6 +667,8 @@ func (c *Context) OpenWindow(id, title string, width, height int, frame func(chi
 	childCtx := &Context{
 		Focus:         childFocus,
 		Inspector:     childInsp,
+		I18n:          c.I18n,
+		Toasts:        widgets.NewToastManager(),
 		Accent:        c.Accent,
 		BackendName:   c.BackendName,
 		ReducedMotion: c.ReducedMotion,
@@ -688,7 +702,7 @@ func (c *Context) OpenWindow(id, title string, width, height int, frame func(chi
 			in.WindowAction = winAct
 			in.WindowResize = winRes
 			fw, fh := float32(w.Width), float32(w.Height)
-			resEdge, resCursor := widgets.DetectResizeEdge(float32(in.MouseX), float32(in.MouseY), fw, fh, in.IsCSD, in.IsMaximized)
+			resEdge, resCursor := childBar.DetectResizeEdge(float32(in.MouseX), float32(in.MouseY), fw, fh, in.IsCSD, in.IsMaximized)
 			if setCur != nil {
 				setCur(resCursor)
 			}
@@ -709,11 +723,14 @@ func (c *Context) OpenWindow(id, title string, width, height int, frame func(chi
 			childCtx.Builder = u
 			childCtx.Input = in
 			childCtx.Theme = c.Theme
+			childCtx.I18n = c.I18n
 			childCtx.Width = float32(w.Width)
 			childCtx.Height = float32(w.Height)
 			childCtx.Scale = in.EffectiveScale()
 			childCtx.deltaTime = 0.016
 			childCtx.animating = false
+			childCtx.pendingCtxMenu = nil
+			childCtx.pendingModal = nil
 			childCtx.setCursor = setCur
 			childCtx.setTitle = setTitleFn
 			childCtx.closeSelf = closeFn
@@ -723,16 +740,41 @@ func (c *Context) OpenWindow(id, title string, width, height int, frame func(chi
 				childCtx.Top = 0
 			}
 
+			toastConsumed := childCtx.Toasts.UpdateWithBottomOffset(childCtx.Width, childCtx.Height, 0, in)
 			u.Rect(0, 0, childCtx.Width, childCtx.Height, childCtx.Theme.BgTop, childCtx.Theme.BgBot, 0, 0, 0)
-			if wbConsumed {
+			if wbConsumed || toastConsumed {
 				savedClick := in.Clicked
+				savedRClick := in.RightClicked
+				savedScroll := in.ScrollY
+				savedKey := in.KeyPressed
+				savedText := in.TextUTF8
 				in.Clicked = false
+				in.RightClicked = false
+				in.ScrollY = 0
+				in.KeyPressed = 0
+				in.TextUTF8 = ""
 				frame(childCtx)
 				in.Clicked = savedClick
+				in.RightClicked = savedRClick
+				in.ScrollY = savedScroll
+				in.KeyPressed = savedKey
+				in.TextUTF8 = savedText
 			} else {
 				frame(childCtx)
 			}
 			childFocus.EndFrame()
+			if childCtx.Toasts.StepAnim(childCtx.deltaTime) {
+				childCtx.RequestFrame()
+			}
+			childCtx.Toasts.DrawWithBottomOffset(u, childCtx.Theme, childCtx.Width, childCtx.Height, 0)
+			if childCtx.pendingCtxMenu != nil {
+				childCtx.pendingCtxMenu.Draw(u, childCtx.Theme, childCtx.Width, childCtx.Height, childCtx.Accent)
+				childCtx.pendingCtxMenu = nil
+			}
+			if childCtx.pendingModal != nil {
+				childCtx.pendingModal.Draw(u, childCtx.Theme, childCtx.Width, childCtx.Height, in, childCtx.Accent)
+				childCtx.pendingModal = nil
+			}
 			childBar.Draw(u, childCtx.Theme, childCtx.Width, in, childCtx.Accent)
 		},
 	})
@@ -906,26 +948,30 @@ func (c *Context) DangerButton(r Rect, label string) bool {
 // ButtonOpt renders a button configured via ButtonOptions (variant, icons, disabled, radius)
 // with automatic Tab focus ring support and zero heap allocations.
 func (c *Context) ButtonOpt(r Rect, label string, opts ButtonOptions) bool {
+	if c == nil || c.Builder == nil || c.Input == nil {
+		return false
+	}
 	if c.Inspector != nil {
 		c.Inspector.Add(label, r, 2)
 	}
 	if !opts.Disabled && c.Focus != nil {
 		c.Focus.RegisterWithRole(label, "push-button", label)
 	}
+	th := core.ResolveTheme(c.Theme)
 	var style widgets.ButtonStyle
-	ringColor := c.Theme.FocusRing
+	ringColor := th.FocusRing
 	switch opts.Variant {
 	case ButtonPrimary:
 		style = widgets.PrimaryButtonStyle(c.Accent)
 	case ButtonDanger:
 		style = widgets.DangerButtonStyle()
-		ringColor = c.Theme.Danger
+		ringColor = th.Danger
 	case ButtonSuccess:
 		style = widgets.SuccessButtonStyle()
-		ringColor = c.Theme.Success
+		ringColor = th.Success
 	default:
-		style = widgets.SecondaryButtonStyle(c.Theme)
-		style.IconColor = c.Theme.TextSecondary
+		style = widgets.SecondaryButtonStyle(th)
+		style.IconColor = th.TextSecondary
 	}
 	style.IconLeft = opts.LeadingIcon
 	style.IconRight = opts.TrailingIcon
@@ -933,14 +979,14 @@ func (c *Context) ButtonOpt(r Rect, label string, opts ButtonOptions) bool {
 	if opts.Radius > 0 {
 		style.Radius = opts.Radius
 	}
-	widgets.DrawButton(c.Builder, r, label, style, c.Input)
+	hov := widgets.DrawButton(c.Builder, r, label, style, c.Input)
 	if opts.Disabled {
 		return false
 	}
 	if c.Focus != nil && c.Focus.IsFocused(label) {
 		widgets.DrawFocusRing(c.Builder, r, style.Radius, ringColor)
 	}
-	clicked := c.Input.Clicked && r.Contains(float32(c.Input.MouseX), float32(c.Input.MouseY))
+	clicked := c.Input.Clicked && hov
 	keyAct := c.Focus != nil && c.Focus.Activated(label, c.Input)
 	return clicked || keyAct
 }

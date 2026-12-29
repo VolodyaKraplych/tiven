@@ -152,6 +152,25 @@ func clampScaledPx(pxSize int, scale float32, maxPx float32) float32 {
 }
 
 func (u *UIBuilder) Rect(x, y, w, h float32, c1, c2, border uint32, radius, borderW float32) {
+	if u.Scale == 1.0 && u.opacityDepth == 0 {
+		u.cmds = append(u.cmds, DrawCmd{
+			Kind:        cmdRect,
+			X:           x,
+			Y:           y,
+			W:           w,
+			H:           h,
+			Color:       c1,
+			Color2:      c2,
+			BorderColor: border,
+			Radius:      radius,
+			BorderW:     borderW,
+		})
+		return
+	}
+	u.rectSlow(x, y, w, h, c1, c2, border, radius, borderW)
+}
+
+func (u *UIBuilder) rectSlow(x, y, w, h float32, c1, c2, border uint32, radius, borderW float32) {
 	s := u.Scale
 	if u.opacityDepth != 0 {
 		c1 = u.applyOpacity(c1)
@@ -200,6 +219,30 @@ func (u *UIBuilder) Text(x, y float32, fontID core.FontID, pxSize int, color cor
 	if len(s) == 0 {
 		return
 	}
+	if u.Scale == 1.0 && u.opacityDepth == 0 {
+		if pxSize < 8 {
+			pxSize = 8
+		} else if pxSize > 96 {
+			pxSize = 96
+		}
+		off := uint32(len(u.textBuf))
+		u.textBuf = append(u.textBuf, s...)
+		u.cmds = append(u.cmds, DrawCmd{
+			Kind:        cmdText,
+			X:           x,
+			Y:           y,
+			W:           float32(pxSize),
+			H:           float32(fontID),
+			Color:       color,
+			Color2:      off,
+			BorderColor: uint32(len(s)),
+		})
+		return
+	}
+	u.textSlow(x, y, fontID, pxSize, color, s)
+}
+
+func (u *UIBuilder) textSlow(x, y float32, fontID core.FontID, pxSize int, color core.Color, s string) {
 	physPx := clampScaledPx(pxSize, u.Scale, 96)
 	off := uint32(len(u.textBuf))
 	u.textBuf = append(u.textBuf, s...)
@@ -222,6 +265,30 @@ func (u *UIBuilder) TextBytes(x, y float32, fontID core.FontID, pxSize int, colo
 	if len(b) == 0 {
 		return
 	}
+	if u.Scale == 1.0 && u.opacityDepth == 0 {
+		if pxSize < 8 {
+			pxSize = 8
+		} else if pxSize > 96 {
+			pxSize = 96
+		}
+		off := uint32(len(u.textBuf))
+		u.textBuf = append(u.textBuf, b...)
+		u.cmds = append(u.cmds, DrawCmd{
+			Kind:        cmdText,
+			X:           x,
+			Y:           y,
+			W:           float32(pxSize),
+			H:           float32(fontID),
+			Color:       color,
+			Color2:      off,
+			BorderColor: uint32(len(b)),
+		})
+		return
+	}
+	u.textBytesSlow(x, y, fontID, pxSize, color, b)
+}
+
+func (u *UIBuilder) textBytesSlow(x, y float32, fontID core.FontID, pxSize int, color core.Color, b []byte) {
 	physPx := clampScaledPx(pxSize, u.Scale, 96)
 	off := uint32(len(u.textBuf))
 	u.textBuf = append(u.textBuf, b...)
@@ -298,14 +365,33 @@ func (u *UIBuilder) Image(x, y, w, h float32, texID uint32, tint uint32, radius 
 }
 
 func (u *UIBuilder) Line(x0, y0, x1, y1, thickness float32, color uint32) {
+	if u.Scale == 1.0 && u.opacityDepth == 0 {
+		u.cmds = append(u.cmds, DrawCmd{
+			Kind:    cmdLine,
+			X:       x0,
+			Y:       y0,
+			W:       x1,
+			H:       y1,
+			Color:   color,
+			BorderW: thickness,
+		})
+		return
+	}
+	u.lineSlow(x0, y0, x1, y1, thickness, color)
+}
+
+func (u *UIBuilder) lineSlow(x0, y0, x1, y1, thickness float32, color uint32) {
 	s := u.Scale
+	if u.opacityDepth != 0 {
+		color = u.applyOpacity(color)
+	}
 	u.cmds = append(u.cmds, DrawCmd{
 		Kind:    cmdLine,
 		X:       x0 * s,
 		Y:       y0 * s,
 		W:       x1 * s,
 		H:       y1 * s,
-		Color:   u.applyOpacity(color),
+		Color:   color,
 		BorderW: thickness * s,
 	})
 }

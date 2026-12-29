@@ -120,6 +120,8 @@ typedef struct {
 #define GLYPH_CACHE_CAP 4096
 #define SHAPE_CACHE_CAP 2048
 #define SHAPE_KEY_MAX 256
+#define SHAPE_GLYPH_POOL_CAP 32768
+#define SHAPE_TEXT_POOL_CAP 131072
 
 typedef struct {
   uint64_t key;
@@ -130,10 +132,11 @@ typedef struct {
 typedef struct {
   uint64_t hash;
   uint32_t last_use;
+  uint32_t text_off;
+  uint32_t glyph_off;
   int font_id;
   int px_size;
   int len;
-  uint8_t text[SHAPE_KEY_MAX];
   uint8_t used;
   ShapedRun run;
 } ShapeEntry;
@@ -147,6 +150,7 @@ typedef struct {
   void *ft_lib;
   void *hb_lib;
   void *fc_lib;
+  void *fc_cfg;
   void *ft_instance;
 
   int (*FT_Init_FreeType)(void **);
@@ -182,6 +186,10 @@ typedef struct {
 
   uint32_t shape_tick;
   uint32_t frame_start_tick;
+  ShapedGlyph *shape_glyph_pool;
+  uint32_t shape_glyph_used;
+  uint8_t *shape_text_pool;
+  uint32_t shape_text_used;
   GlyphEntry glyph_cache[GLYPH_CACHE_CAP];
   ShapeEntry shape_cache[SHAPE_CACHE_CAP];
 } FontEngine;
@@ -368,19 +376,18 @@ static int resolve_fontconfig(const char *query, char *out_path, size_t out_sz) 
       !FcFontMatch || !FcPatternGetString || !FcPatternDestroy) {
     return 0;
   }
-  static void *s_cfg = NULL;
-  if (!s_cfg)
-    s_cfg = FcInitLoadConfigAndFonts();
-  if (!s_cfg)
+  if (!g_fe.fc_cfg)
+    g_fe.fc_cfg = FcInitLoadConfigAndFonts();
+  if (!g_fe.fc_cfg)
     return 0;
 
   void *pat = FcNameParse((const unsigned char *)query);
   if (!pat)
     return 0;
-  FcConfigSubstitute(s_cfg, pat, 0);
+  FcConfigSubstitute(g_fe.fc_cfg, pat, 0);
   FcDefaultSubstitute(pat);
   int res = 0;
-  void *match = FcFontMatch(s_cfg, pat, &res);
+  void *match = FcFontMatch(g_fe.fc_cfg, pat, &res);
   int ok = 0;
   if (match) {
     unsigned char *file = NULL;
@@ -439,10 +446,31 @@ static int find_direct_system_font(int slot, char *out_path, size_t out_sz) {
   return 0;
 }
 
+static int ensure_shape_pools(void) {
+  if (!g_fe.shape_glyph_pool) {
+    g_fe.shape_glyph_pool =
+        (ShapedGlyph *)malloc((size_t)SHAPE_GLYPH_POOL_CAP * sizeof(ShapedGlyph));
+  }
+  if (!g_fe.shape_text_pool) {
+    g_fe.shape_text_pool = (uint8_t *)malloc((size_t)SHAPE_TEXT_POOL_CAP);
+  }
+  return (g_fe.shape_glyph_pool != NULL && g_fe.shape_text_pool != NULL);
+}
+
+static void shape_pools_reset(void) {
+  memset(g_fe.shape_cache, 0, sizeof(g_fe.shape_cache));
+  g_fe.shape_glyph_used = 0;
+  g_fe.shape_text_used = 0;
+  g_fe.atlas_reset_gen++;
+}
+
 static void atlas_reset(void) {
-  memset(g_fe.atlas, 0, (size_t)FONT_ATLAS_W * FONT_ATLAS_H);
+  if (g_fe.atlas)
+    memset(g_fe.atlas, 0, (size_t)FONT_ATLAS_W * FONT_ATLAS_H);
   memset(g_fe.glyph_cache, 0, sizeof(g_fe.glyph_cache));
   memset(g_fe.shape_cache, 0, sizeof(g_fe.shape_cache));
+  g_fe.shape_glyph_used = 0;
+  g_fe.shape_text_used = 0;
   g_fe.shelf_x = 1;
   g_fe.shelf_y = 1;
   g_fe.shelf_h = 0;
@@ -450,6 +478,63 @@ static void atlas_reset(void) {
   g_fe.dirty_y1 = FONT_ATLAS_H;
   g_fe.atlas_ver++;
   g_fe.atlas_reset_gen++;
+}
+
+static void release_fc_and_handles(void) {
+  if (g_fe.hb_buf && g_fe.hb_buffer_destroy) {
+    g_fe.hb_buffer_destroy(g_fe.hb_buf);
+    g_fe.hb_buf = NULL;
+  }
+  for (int s = 0; s < 3; s++) {
+    void *hf = g_fe.hb_fonts[s];
+    if (hf) {
+      int dup = 0;
+      for (int prev = 0; prev < s; prev++) {
+        if (g_fe.hb_fonts[prev] == hf) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && g_fe.hb_font_destroy)
+        g_fe.hb_font_destroy(hf);
+      g_fe.hb_fonts[s] = NULL;
+    }
+    FT_FaceRec *fc = g_fe.faces[s];
+    if (fc) {
+      int dup = 0;
+      for (int prev = 0; prev < s; prev++) {
+        if (g_fe.faces[prev] == fc) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && g_fe.FT_Done_Face)
+        g_fe.FT_Done_Face(fc);
+      g_fe.faces[s] = NULL;
+    }
+  }
+  if (g_fe.ft_instance && g_fe.FT_Done_FreeType) {
+    g_fe.FT_Done_FreeType(g_fe.ft_instance);
+    g_fe.ft_instance = NULL;
+  }
+  if (g_fe.fc_cfg && g_fe.fc_lib) {
+    void (*FcConfigDestroy)(void *) = dlsym(g_fe.fc_lib, "FcConfigDestroy");
+    if (FcConfigDestroy)
+      FcConfigDestroy(g_fe.fc_cfg);
+    g_fe.fc_cfg = NULL;
+  }
+  if (g_fe.fc_lib) {
+    dlclose(g_fe.fc_lib);
+    g_fe.fc_lib = NULL;
+  }
+  if (g_fe.hb_lib) {
+    dlclose(g_fe.hb_lib);
+    g_fe.hb_lib = NULL;
+  }
+  if (g_fe.ft_lib) {
+    dlclose(g_fe.ft_lib);
+    g_fe.ft_lib = NULL;
+  }
 }
 
 static uint32_t normalize_fallback_cp(uint32_t cp) {
@@ -501,11 +586,14 @@ static void init_embedded_font_fallback(void) {
   if (!g_fe.atlas) {
     g_fe.atlas = (uint8_t *)calloc(1, (size_t)FONT_ATLAS_W * FONT_ATLAS_H);
   }
-  if (!g_fe.atlas)
+  if (!g_fe.atlas || !ensure_shape_pools())
     return;
   g_fe.shelf_x = 1;
   g_fe.shelf_y = 1;
   g_fe.shelf_h = 0;
+  g_fe.atlas_ver = 1;
+  g_fe.dirty_y0 = 0;
+  g_fe.dirty_y1 = 1;
   g_fe.embedded_mode = 1;
   g_fe.active = 1;
   snprintf(g_fe.info, sizeof(g_fe.info), "Embedded R8 (Liberation Sans UTF-8)");
@@ -533,67 +621,69 @@ static CachedGlyph get_or_rasterize_emb_glyph(int px_size, uint32_t cp) {
   cg.adv_x = (int16_t)adv;
   cg.left = (int16_t)roundf((float)eg->left * scale);
   cg.top = (int16_t)roundf((float)eg->top * scale);
-  if (eg->w > 0 && eg->h > 0) {
+  if (eg->w > 0 && eg->h > 0 && g_fe.atlas) {
     int dw = (int)ceilf((float)eg->w * scale);
     int dh = (int)ceilf((float)eg->h * scale);
     if (dw < 1)
       dw = 1;
     if (dh < 1)
       dh = 1;
-    if (g_fe.shelf_x + dw + 1 >= FONT_ATLAS_W) {
-      g_fe.shelf_x = 1;
-      g_fe.shelf_y += g_fe.shelf_h + 1;
-      g_fe.shelf_h = 0;
-    }
-    if (g_fe.shelf_y + dh + 1 >= FONT_ATLAS_H) {
-      atlas_reset();
-      idx = (uint32_t)((key ^ (key >> 17) ^ (key >> 33)) & (GLYPH_CACHE_CAP - 1));
-    }
-    int ax = g_fe.shelf_x;
-    int ay = g_fe.shelf_y;
-    const uint8_t *sb = EMB_BITMAPS + eg->off;
-    int sw = eg->w, sh = eg->h;
-    for (int y = 0; y < dh; y++) {
-      float fy = ((float)y + 0.5f) / scale - 0.5f;
-      if (fy < 0.0f)
-        fy = 0.0f;
-      if (fy > (float)(sh - 1))
-        fy = (float)(sh - 1);
-      int y0 = (int)fy;
-      int y1 = (y0 + 1 < sh) ? (y0 + 1) : y0;
-      float wy = fy - (float)y0;
-      uint8_t *drow = g_fe.atlas + (size_t)(ay + y) * FONT_ATLAS_W + ax;
-      for (int x = 0; x < dw; x++) {
-        float fx = ((float)x + 0.5f) / scale - 0.5f;
-        if (fx < 0.0f)
-          fx = 0.0f;
-        if (fx > (float)(sw - 1))
-          fx = (float)(sw - 1);
-        int x0 = (int)fx;
-        int x1 = (x0 + 1 < sw) ? (x0 + 1) : x0;
-        float wx = fx - (float)x0;
-        float v00 = sb[y0 * sw + x0], v10 = sb[y0 * sw + x1];
-        float v01 = sb[y1 * sw + x0], v11 = sb[y1 * sw + x1];
-        float v =
-            (v00 * (1.0f - wx) + v10 * wx) * (1.0f - wy) + (v01 * (1.0f - wx) + v11 * wx) * wy;
-        int iv = (int)(v + 0.5f);
-        if (iv > 255)
-          iv = 255;
-        drow[x] = (uint8_t)iv;
+    if (dw + 2 < FONT_ATLAS_W && dh + 2 < FONT_ATLAS_H) {
+      if (g_fe.shelf_x + dw + 1 >= FONT_ATLAS_W) {
+        g_fe.shelf_x = 1;
+        g_fe.shelf_y += g_fe.shelf_h + 1;
+        g_fe.shelf_h = 0;
       }
+      if (g_fe.shelf_y + dh + 1 >= FONT_ATLAS_H) {
+        atlas_reset();
+        idx = (uint32_t)((key ^ (key >> 17) ^ (key >> 33)) & (GLYPH_CACHE_CAP - 1));
+      }
+      int ax = g_fe.shelf_x;
+      int ay = g_fe.shelf_y;
+      const uint8_t *sb = EMB_BITMAPS + eg->off;
+      int sw = eg->w, sh = eg->h;
+      for (int y = 0; y < dh; y++) {
+        float fy = ((float)y + 0.5f) / scale - 0.5f;
+        if (fy < 0.0f)
+          fy = 0.0f;
+        if (fy > (float)(sh - 1))
+          fy = (float)(sh - 1);
+        int y0 = (int)fy;
+        int y1 = (y0 + 1 < sh) ? (y0 + 1) : y0;
+        float wy = fy - (float)y0;
+        uint8_t *drow = g_fe.atlas + (size_t)(ay + y) * FONT_ATLAS_W + ax;
+        for (int x = 0; x < dw; x++) {
+          float fx = ((float)x + 0.5f) / scale - 0.5f;
+          if (fx < 0.0f)
+            fx = 0.0f;
+          if (fx > (float)(sw - 1))
+            fx = (float)(sw - 1);
+          int x0 = (int)fx;
+          int x1 = (x0 + 1 < sw) ? (x0 + 1) : x0;
+          float wx = fx - (float)x0;
+          float v00 = sb[y0 * sw + x0], v10 = sb[y0 * sw + x1];
+          float v01 = sb[y1 * sw + x0], v11 = sb[y1 * sw + x1];
+          float v =
+              (v00 * (1.0f - wx) + v10 * wx) * (1.0f - wy) + (v01 * (1.0f - wx) + v11 * wx) * wy;
+          int iv = (int)(v + 0.5f);
+          if (iv > 255)
+            iv = 255;
+          drow[x] = (uint8_t)iv;
+        }
+      }
+      cg.ax = (uint16_t)ax;
+      cg.ay = (uint16_t)ay;
+      cg.bw = (uint16_t)dw;
+      cg.bh = (uint16_t)dh;
+      g_fe.shelf_x += dw + 1;
+      if (dh > g_fe.shelf_h)
+        g_fe.shelf_h = dh;
+      if (g_fe.dirty_y1 == 0 || ay < g_fe.dirty_y0)
+        g_fe.dirty_y0 = ay;
+      if (ay + dh > g_fe.dirty_y1)
+        g_fe.dirty_y1 = ay + dh;
+      g_fe.atlas_ver++;
     }
-    cg.ax = (uint16_t)ax;
-    cg.ay = (uint16_t)ay;
-    cg.bw = (uint16_t)dw;
-    cg.bh = (uint16_t)dh;
-    g_fe.shelf_x += dw + 1;
-    if (dh > g_fe.shelf_h)
-      g_fe.shelf_h = dh;
-    if (g_fe.dirty_y1 == 0 || ay < g_fe.dirty_y0)
-      g_fe.dirty_y0 = ay;
-    if (ay + dh > g_fe.dirty_y1)
-      g_fe.dirty_y1 = ay + dh;
-    g_fe.atlas_ver++;
   }
   GlyphEntry *slot_e = &g_fe.glyph_cache[idx];
   slot_e->key = key;
@@ -602,7 +692,7 @@ static CachedGlyph get_or_rasterize_emb_glyph(int px_size, uint32_t cp) {
   return cg;
 }
 
-void ui_font_init(void) {
+static void ui_font_init_locked(void) {
   if (g_fe.initialized)
     return;
   g_fe.initialized = 1;
@@ -633,14 +723,12 @@ void ui_font_init(void) {
   g_fe.FT_Get_Char_Index = dlsym(g_fe.ft_lib, "FT_Get_Char_Index");
   if (!g_fe.FT_Init_FreeType || !g_fe.FT_New_Face || !g_fe.FT_Set_Pixel_Sizes ||
       !g_fe.FT_Load_Glyph) {
-    dlclose(g_fe.ft_lib);
-    g_fe.ft_lib = NULL;
+    release_fc_and_handles();
     init_embedded_font_fallback();
     return;
   }
   if (g_fe.FT_Init_FreeType(&g_fe.ft_instance) != 0) {
-    dlclose(g_fe.ft_lib);
-    g_fe.ft_lib = NULL;
+    release_fc_and_handles();
     init_embedded_font_fallback();
     return;
   }
@@ -721,33 +809,22 @@ void ui_font_init(void) {
     g_fe.hb_fonts[0] = g_fe.hb_fonts[1] ? g_fe.hb_fonts[1] : g_fe.hb_fonts[2];
   }
   if (!g_fe.faces[0]) {
-    if (g_fe.hb_buf && g_fe.hb_buffer_destroy) {
-      g_fe.hb_buffer_destroy(g_fe.hb_buf);
-      g_fe.hb_buf = NULL;
-    }
-    if (g_fe.ft_instance && g_fe.FT_Done_FreeType) {
-      g_fe.FT_Done_FreeType(g_fe.ft_instance);
-      g_fe.ft_instance = NULL;
-    }
-    if (g_fe.hb_lib) {
-      dlclose(g_fe.hb_lib);
-      g_fe.hb_lib = NULL;
-    }
-    if (g_fe.fc_lib) {
-      dlclose(g_fe.fc_lib);
-      g_fe.fc_lib = NULL;
-    }
-    if (g_fe.ft_lib) {
-      dlclose(g_fe.ft_lib);
-      g_fe.ft_lib = NULL;
-    }
+    release_fc_and_handles();
     init_embedded_font_fallback();
     return;
   }
 
   g_fe.atlas = (uint8_t *)calloc((size_t)FONT_ATLAS_W * FONT_ATLAS_H, 1);
-  if (!g_fe.atlas)
+  if (!g_fe.atlas || !ensure_shape_pools()) {
+    free(g_fe.atlas);
+    g_fe.atlas = NULL;
+    free(g_fe.shape_glyph_pool);
+    g_fe.shape_glyph_pool = NULL;
+    free(g_fe.shape_text_pool);
+    g_fe.shape_text_pool = NULL;
+    release_fc_and_handles();
     return;
+  }
   g_fe.shelf_x = 1;
   g_fe.shelf_y = 1;
   g_fe.shelf_h = 0;
@@ -762,50 +839,61 @@ void ui_font_init(void) {
            from_cache ? ", cached" : "");
 }
 
+void ui_font_init(void) {
+  FONT_LOCK();
+  ui_font_init_locked();
+  FONT_UNLOCK();
+}
+
 void ui_font_shutdown(void) {
-  if (!g_fe.initialized)
+  FONT_LOCK();
+  if (!g_fe.initialized) {
+    FONT_UNLOCK();
     return;
-  if (g_fe.hb_buf && g_fe.hb_buffer_destroy)
-    g_fe.hb_buffer_destroy(g_fe.hb_buf);
-  for (int s = 0; s < 3; s++) {
-    if (g_fe.hb_fonts[s] && g_fe.hb_font_destroy)
-      g_fe.hb_font_destroy(g_fe.hb_fonts[s]);
-    if (g_fe.faces[s] && g_fe.FT_Done_Face)
-      g_fe.FT_Done_Face(g_fe.faces[s]);
   }
-  if (g_fe.ft_instance && g_fe.FT_Done_FreeType)
-    g_fe.FT_Done_FreeType(g_fe.ft_instance);
+  release_fc_and_handles();
   free(g_fe.atlas);
-  if (g_fe.fc_lib)
-    dlclose(g_fe.fc_lib);
-  if (g_fe.hb_lib)
-    dlclose(g_fe.hb_lib);
-  if (g_fe.ft_lib)
-    dlclose(g_fe.ft_lib);
+  free(g_fe.shape_glyph_pool);
+  free(g_fe.shape_text_pool);
   memset(&g_fe, 0, sizeof(g_fe));
+  FONT_UNLOCK();
 }
 
 const char *ui_font_info(void) {
+  FONT_LOCK();
   if (!g_fe.initialized)
-    ui_font_init();
-  return g_fe.info;
+    ui_font_init_locked();
+  const char *info = g_fe.info;
+  FONT_UNLOCK();
+  return info;
 }
 
 int font_engine_is_active(void) {
+  FONT_LOCK();
   if (!g_fe.initialized)
-    ui_font_init();
-  return g_fe.active;
+    ui_font_init_locked();
+  int active = g_fe.active;
+  FONT_UNLOCK();
+  return active;
 }
 
 const uint8_t *font_atlas_pixels(int *out_w, int *out_h) {
+  FONT_LOCK();
   if (out_w)
     *out_w = FONT_ATLAS_W;
   if (out_h)
     *out_h = FONT_ATLAS_H;
-  return g_fe.atlas;
+  const uint8_t *px = g_fe.atlas;
+  FONT_UNLOCK();
+  return px;
 }
 
-uint32_t font_atlas_version(void) { return g_fe.atlas_ver; }
+uint32_t font_atlas_version(void) {
+  FONT_LOCK();
+  uint32_t ver = g_fe.atlas_ver;
+  FONT_UNLOCK();
+  return ver;
+}
 
 uint32_t font_atlas_reset_gen(void) {
   FONT_LOCK();
@@ -821,10 +909,12 @@ void font_begin_frame(void) {
 }
 
 void font_atlas_dirty_rows(int *out_y0, int *out_y1) {
+  FONT_LOCK();
   if (out_y0)
     *out_y0 = g_fe.dirty_y0;
   if (out_y1)
     *out_y1 = g_fe.dirty_y1;
+  FONT_UNLOCK();
 }
 
 static int resolve_slot(int font_id) {
@@ -885,7 +975,8 @@ static CachedGlyph get_or_rasterize_glyph(int slot, int px_size, uint32_t glyph_
   cg.top = (int16_t)gs->bitmap_top;
   cg.adv_x = (int16_t)((gs->advance.x + 32) >> 6);
 
-  if (bw > 0 && bh > 0 && gs->bitmap.buffer) {
+  if (bw > 0 && bh > 0 && gs->bitmap.buffer && g_fe.atlas && bw + 2 < FONT_ATLAS_W &&
+      bh + 2 < FONT_ATLAS_H) {
     if (g_fe.shelf_x + bw + 1 >= FONT_ATLAS_W) {
       g_fe.shelf_x = 1;
       g_fe.shelf_y += g_fe.shelf_h + 1;
@@ -968,7 +1059,8 @@ static ShapeEntry *find_or_pick_shape_slot(uint32_t base, uint64_t h, int slot, 
   for (int probe = 0; probe < 16; probe++) {
     ShapeEntry *cand = &g_fe.shape_cache[(base + probe) & (SHAPE_CACHE_CAP - 1)];
     if (cand->used && cand->hash == h && cand->font_id == slot && cand->px_size == px_size &&
-        cand->len == len && memcmp(cand->text, utf8, (size_t)len) == 0) {
+        cand->len == len && g_fe.shape_text_pool &&
+        memcmp(g_fe.shape_text_pool + cand->text_off, utf8, (size_t)len) == 0) {
       cand->last_use = g_fe.shape_tick;
       *out_hit = 1;
       return cand;
@@ -990,10 +1082,70 @@ static ShapeEntry *find_or_pick_shape_slot(uint32_t base, uint64_t h, int slot, 
   return oldest_prev ? oldest_prev : oldest_any;
 }
 
+static int commit_shape_entry(ShapeEntry **p_se, uint32_t base, uint64_t h, int slot, int px_size,
+                              const uint8_t *utf8, int len, const ShapedRun *tmp_run,
+                              const ShapedGlyph *tmp_glyphs) {
+  if (!ensure_shape_pools())
+    return 0;
+  ShapeEntry *se = *p_se;
+  uint32_t gcount = (uint32_t)(tmp_run->count > 0 ? tmp_run->count : 0);
+  uint32_t ulen = (uint32_t)(len > 0 ? len : 0);
+
+  uint32_t g_off;
+  uint32_t t_off;
+  int reuse_g = (se->used && gcount <= (uint32_t)se->run.count);
+  int reuse_t = (se->used && ulen <= (uint32_t)se->len);
+
+  if ((!reuse_g && g_fe.shape_glyph_used + gcount > SHAPE_GLYPH_POOL_CAP) ||
+      (!reuse_t && g_fe.shape_text_used + ulen > SHAPE_TEXT_POOL_CAP)) {
+    shape_pools_reset();
+    int hit = 0;
+    se = find_or_pick_shape_slot(base, h, slot, px_size, utf8, len, &hit);
+    reuse_g = 0;
+    reuse_t = 0;
+    *p_se = se;
+    if (gcount > SHAPE_GLYPH_POOL_CAP || ulen > SHAPE_TEXT_POOL_CAP)
+      return 0;
+  }
+
+  if (reuse_g) {
+    g_off = se->glyph_off;
+  } else {
+    g_off = g_fe.shape_glyph_used;
+    g_fe.shape_glyph_used += gcount;
+  }
+  if (reuse_t) {
+    t_off = se->text_off;
+  } else {
+    t_off = g_fe.shape_text_used;
+    g_fe.shape_text_used += ulen;
+  }
+
+  if (gcount > 0) {
+    memcpy(g_fe.shape_glyph_pool + g_off, tmp_glyphs, (size_t)gcount * sizeof(ShapedGlyph));
+  }
+  if (ulen > 0) {
+    memcpy(g_fe.shape_text_pool + t_off, utf8, (size_t)ulen);
+  }
+
+  se->run = *tmp_run;
+  se->run.hash = h;
+  se->run.glyphs = g_fe.shape_glyph_pool + g_off;
+  se->glyph_off = g_off;
+  se->text_off = t_off;
+  se->hash = h;
+  se->font_id = slot;
+  se->px_size = px_size;
+  se->len = len;
+  se->used = 1;
+  se->last_use = g_fe.shape_tick;
+  return 1;
+}
+
 static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int font_id,
                                              int px_size) {
   if (!g_fe.initialized)
-    ui_font_init();
+    ui_font_init_locked();
   if (!g_fe.active || !utf8 || len <= 0)
     return NULL;
 
@@ -1014,10 +1166,14 @@ static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int f
     return &se->run;
 
   ShapedRun tmp_run;
+  ShapedGlyph tmp_glyphs[FONT_MAX_SHAPED_GLYPHS];
   for (int attempt = 0; attempt < 2; attempt++) {
     uint32_t gen_start = g_fe.atlas_reset_gen;
     tmp_run.count = 0;
     tmp_run.width = 0.0f;
+    tmp_run.hash = h;
+    tmp_run.monotonic = 1;
+    tmp_run.glyphs = NULL;
 
     if (g_fe.embedded_mode) {
       float scale = (float)px_size / (float)EMB_FONT_NATIVE_PX;
@@ -1029,12 +1185,14 @@ static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int f
       int pos = 0;
       while (pos < len && tmp_run.count < FONT_MAX_SHAPED_GLYPHS) {
         uint32_t cp = decode_utf8(utf8, len, &pos);
-        ShapedGlyph *sg = &tmp_run.glyphs[tmp_run.count++];
+        ShapedGlyph *sg = &tmp_glyphs[tmp_run.count++];
         sg->glyph_id = cp;
         sg->x_off = 0;
         sg->y_off = 0;
         sg->g = get_or_rasterize_emb_glyph(px_size, cp);
         sg->x_adv = sg->g.adv_x;
+        if (sg->x_adv < 0 || sg->g.left < -4)
+          tmp_run.monotonic = 0;
         pen_x += (float)sg->x_adv;
       }
       tmp_run.width = pen_x;
@@ -1066,7 +1224,7 @@ static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int f
           count = FONT_MAX_SHAPED_GLYPHS;
 
         for (unsigned int i = 0; i < count; i++) {
-          ShapedGlyph *sg = &tmp_run.glyphs[tmp_run.count++];
+          ShapedGlyph *sg = &tmp_glyphs[tmp_run.count++];
           sg->glyph_id = infos[i].codepoint;
           if (sg->glyph_id == 0 && g_fe.FT_Get_Char_Index) {
             int cp_pos = (int)infos[i].cluster;
@@ -1084,6 +1242,8 @@ static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int f
           sg->y_off = (int16_t)((pos[i].y_offset + 32) >> 6);
           sg->x_adv = (int16_t)((pos[i].x_advance + 32) >> 6);
           sg->g = get_or_rasterize_glyph(slot, px_size, sg->glyph_id);
+          if (sg->x_adv < 0 || sg->x_off + sg->g.left < -4)
+            tmp_run.monotonic = 0;
           pen_x += (float)sg->x_adv;
         }
       } else if (g_fe.FT_Get_Char_Index) {
@@ -1096,12 +1256,14 @@ static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int f
             if (norm != cp)
               gid = g_fe.FT_Get_Char_Index(face, norm);
           }
-          ShapedGlyph *sg = &tmp_run.glyphs[tmp_run.count++];
+          ShapedGlyph *sg = &tmp_glyphs[tmp_run.count++];
           sg->glyph_id = gid;
           sg->x_off = 0;
           sg->y_off = 0;
           sg->g = get_or_rasterize_glyph(slot, px_size, gid);
           sg->x_adv = sg->g.adv_x;
+          if (sg->x_adv < 0 || sg->g.left < -4)
+            tmp_run.monotonic = 0;
           pen_x += (float)sg->x_adv;
         }
       }
@@ -1115,16 +1277,23 @@ static const ShapedRun *font_shape_text_impl(const uint8_t *utf8, int len, int f
     }
   }
 
-  se->run = tmp_run;
-  se->hash = h;
-  se->font_id = slot;
-  se->px_size = px_size;
-  se->len = len;
-  memcpy(se->text, utf8, (size_t)len);
-  se->used = 1;
-  se->last_use = g_fe.shape_tick;
+  if (!commit_shape_entry(&se, base, h, slot, px_size, utf8, len, &tmp_run, tmp_glyphs))
+    return NULL;
   return &se->run;
 }
+
+void font_shape_batch_begin(void) {
+  FONT_LOCK();
+  if (!g_fe.initialized)
+    ui_font_init_locked();
+  g_fe.frame_start_tick = g_fe.shape_tick + 1u;
+}
+
+const ShapedRun *font_shape_text_locked(const uint8_t *utf8, int len, int font_id, int px_size) {
+  return font_shape_text_impl(utf8, len, font_id, px_size);
+}
+
+void font_shape_batch_end(void) { FONT_UNLOCK(); }
 
 const ShapedRun *font_shape_text(const uint8_t *utf8, int len, int font_id, int px_size) {
   FONT_LOCK();
@@ -1135,9 +1304,11 @@ const ShapedRun *font_shape_text(const uint8_t *utf8, int len, int font_id, int 
 
 void ui_measure_text(const char *utf8, int len, int font_id, int px_size, float *out_w,
                      float *out_h) {
+  FONT_LOCK();
   if (!g_fe.initialized)
-    ui_font_init();
+    ui_font_init_locked();
   if (!utf8 || len <= 0) {
+    FONT_UNLOCK();
     if (out_w)
       *out_w = 0.0f;
     if (out_h)
@@ -1145,15 +1316,19 @@ void ui_measure_text(const char *utf8, int len, int font_id, int px_size, float 
     return;
   }
   if (g_fe.active) {
-    const ShapedRun *r = font_shape_text((const uint8_t *)utf8, len, font_id, px_size);
+    const ShapedRun *r = font_shape_text_impl((const uint8_t *)utf8, len, font_id, px_size);
     if (r) {
+      float rw = r->width;
+      float rh = r->height;
+      FONT_UNLOCK();
       if (out_w)
-        *out_w = r->width;
+        *out_w = rw;
       if (out_h)
-        *out_h = r->height;
+        *out_h = rh;
       return;
     }
   }
+  FONT_UNLOCK();
   int scale = px_size / 8;
   if (scale < 1)
     scale = 1;
@@ -1166,9 +1341,11 @@ void ui_measure_text(const char *utf8, int len, int font_id, int px_size, float 
 /* GPU SDF glyph generator (8-bit signed distance field into shared R8 atlas) */
 static void compute_glyph_sdf(const uint8_t *src, int bw, int bh, int pitch, int mono,
                               uint8_t *out_sdf, int spread) {
+  if (bw <= 0 || bh <= 0 || bw > 512 || bh > 512 || spread < 0 || spread > 32)
+    return;
   int sw = bw + spread * 2;
   int sh = bh + spread * 2;
-  float max_d = (float)spread;
+  float max_d = spread > 0 ? (float)spread : 1.0f;
   /* Small fixed-stack or temp buffer for binary occupancy */
   uint8_t *inside = (uint8_t *)calloc((size_t)sw * (size_t)sh, 1);
   if (!inside)
@@ -1257,7 +1434,8 @@ static CachedGlyph get_or_rasterize_sdf_glyph(int slot, uint32_t glyph_id) {
   int sp = FONT_SDF_SPREAD;
   cg.adv_x = (int16_t)((gs->advance.x + 32) >> 6);
 
-  if (bw > 0 && bh > 0 && gs->bitmap.buffer) {
+  if (bw > 0 && bh > 0 && bw <= 512 && bh <= 512 && gs->bitmap.buffer && g_fe.atlas &&
+      bw + sp * 2 + 2 < FONT_ATLAS_W && bh + sp * 2 + 2 < FONT_ATLAS_H) {
     int sw = bw + sp * 2;
     int sh = bh + sp * 2;
     cg.bw = (uint16_t)sw;
@@ -1296,6 +1474,9 @@ static CachedGlyph get_or_rasterize_sdf_glyph(int slot, uint32_t glyph_id) {
       if (ay + sh > g_fe.dirty_y1)
         g_fe.dirty_y1 = ay + sh;
       g_fe.atlas_ver++;
+    } else {
+      cg.bw = 0;
+      cg.bh = 0;
     }
   }
 
@@ -1308,9 +1489,11 @@ static CachedGlyph get_or_rasterize_sdf_glyph(int slot, uint32_t glyph_id) {
 
 static const ShapedRun *font_shape_text_sdf_impl(const uint8_t *utf8, int len, int font_id) {
   if (!g_fe.initialized)
-    ui_font_init();
+    ui_font_init_locked();
   if (!g_fe.active || !utf8 || len <= 0)
     return NULL;
+  if (g_fe.embedded_mode || !g_fe.FT_Get_Char_Index)
+    return font_shape_text_impl(utf8, len, font_id, FONT_SDF_REF_PX);
   int slot = resolve_slot(font_id);
   int key_px = FONT_SDF_REF_PX | 0x4000;
   if (len > SHAPE_KEY_MAX)
@@ -1325,10 +1508,14 @@ static const ShapedRun *font_shape_text_sdf_impl(const uint8_t *utf8, int len, i
     return &dst->run;
 
   ShapedRun tmp_run;
+  ShapedGlyph tmp_glyphs[FONT_MAX_SHAPED_GLYPHS];
   for (int attempt = 0; attempt < 2; attempt++) {
     uint32_t gen_start = g_fe.atlas_reset_gen;
     tmp_run.count = 0;
     tmp_run.width = 0.0f;
+    tmp_run.hash = h;
+    tmp_run.monotonic = 1;
+    tmp_run.glyphs = NULL;
     ensure_pixel_size(slot, FONT_SDF_REF_PX);
     FT_FaceRec *face = g_fe.faces[slot];
     tmp_run.ascent = (float)FONT_SDF_REF_PX * 0.82f;
@@ -1342,12 +1529,14 @@ static const ShapedRun *font_shape_text_sdf_impl(const uint8_t *utf8, int len, i
       uint32_t cp = decode_utf8(utf8, len, &pos);
       uint32_t gid = g_fe.FT_Get_Char_Index(face, cp);
       CachedGlyph cg = get_or_rasterize_sdf_glyph(slot, gid);
-      ShapedGlyph *sg = &tmp_run.glyphs[tmp_run.count++];
+      ShapedGlyph *sg = &tmp_glyphs[tmp_run.count++];
       sg->glyph_id = gid;
       sg->x_off = 0;
       sg->y_off = 0;
       sg->x_adv = cg.adv_x;
       sg->g = cg;
+      if (sg->x_adv < 0 || sg->g.left < -4)
+        tmp_run.monotonic = 0;
       pen_x += (float)cg.adv_x;
     }
     tmp_run.width = pen_x;
@@ -1358,14 +1547,8 @@ static const ShapedRun *font_shape_text_sdf_impl(const uint8_t *utf8, int len, i
     }
   }
 
-  dst->run = tmp_run;
-  dst->used = 1;
-  dst->hash = h;
-  dst->font_id = slot;
-  dst->px_size = key_px;
-  dst->len = len;
-  dst->last_use = g_fe.shape_tick;
-  memcpy(dst->text, utf8, (size_t)len);
+  if (!commit_shape_entry(&dst, base, h, slot, key_px, utf8, len, &tmp_run, tmp_glyphs))
+    return NULL;
   return &dst->run;
 }
 

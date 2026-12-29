@@ -11,13 +11,44 @@ typedef struct CocoaBackend {
   NSView *view;
   CpuRenderer *cpu;
   int width, height;
+  int min_w, min_h;
+  int max_w, max_h;
   int resizable;
+  int first_frame;
   float scale;
   int mouse_x, mouse_y, mouse_down, clicked, right_clicked, scroll_y;
   int key_pressed, mods, text_len, should_close, resized;
   char text_utf8[32];
   char detail[128];
 } CocoaBackend;
+
+static void cocoa_apply_size_bounds(CocoaBackend *c) {
+  if (!c || !c->window)
+    return;
+  int mw = c->resizable ? c->min_w : c->width;
+  int mh = c->resizable ? c->min_h : c->height;
+  int xw = c->resizable ? c->max_w : c->width;
+  int xh = c->resizable ? c->max_h : c->height;
+  if (mw > 0 || mh > 0) {
+    CGFloat w = mw > 0 ? (CGFloat)mw : 1.0;
+    CGFloat h = mh > 0 ? (CGFloat)mh : 1.0;
+    NSRect frame = [c->window frameRectForContentRect:NSMakeRect(0, 0, w, h)];
+    [c->window setMinSize:frame.size];
+  } else {
+    [c->window setMinSize:NSMakeSize(1.0, 1.0)];
+  }
+  if (xw > 0 || xh > 0) {
+    NSRect content = NSMakeRect(0, 0, 100, 100);
+    NSRect frame = [c->window frameRectForContentRect:content];
+    CGFloat dx = frame.size.width - content.size.width;
+    CGFloat dy = frame.size.height - content.size.height;
+    CGFloat w = xw > 0 ? (CGFloat)xw + dx : (CGFloat)FLT_MAX;
+    CGFloat h = xh > 0 ? (CGFloat)xh + dy : (CGFloat)FLT_MAX;
+    [c->window setMaxSize:NSMakeSize(w, h)];
+  } else {
+    [c->window setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
+  }
+}
 
 CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int threads,
                                  int resizable, char *err, int err_len) {
@@ -38,20 +69,40 @@ CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int t
       snprintf(err, (size_t)err_len, "NSWindow creation failed");
       return NULL;
     }
-    [win setTitle:[NSString stringWithUTF8String:(title ? title : "tiven")]];
+    [win setReleasedWhenClosed:NO];
+    NSString *nsTitle = [NSString stringWithUTF8String:(title ? title : "tiven")];
+    if (nsTitle)
+      [win setTitle:nsTitle];
     [win makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 
     CocoaBackend *c = (CocoaBackend *)calloc(1, sizeof(CocoaBackend));
+    if (!c) {
+      [win close];
+      [win release];
+      snprintf(err, (size_t)err_len, "CocoaBackend allocation failed");
+      return NULL;
+    }
     c->window = win;
     c->view = [win contentView];
     c->width = width;
     c->height = height;
     c->resizable = resizable ? 1 : 0;
+    c->first_frame = 1;
     c->scale = (float)[win backingScaleFactor];
     if (c->scale < 1.0f)
       c->scale = 1.0f;
     c->cpu = cpu_renderer_create((int)(width * c->scale), (int)(height * c->scale), threads);
+    if (!c->cpu) {
+      [win close];
+      [win release];
+      free(c);
+      snprintf(err, (size_t)err_len, "CPU renderer creation failed");
+      return NULL;
+    }
+    if (!c->resizable) {
+      cocoa_apply_size_bounds(c);
+    }
     snprintf(c->detail, sizeof(c->detail),
              "macOS Cocoa CGImage (64x32 tiles, %dT SIMD, %.1fx Retina)", threads, c->scale);
     return c;
@@ -95,21 +146,29 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
 
         unsigned short kc = [ev keyCode];
         if (kc == 53)
-          c->key_pressed = 27; /* Esc */
+          c->key_pressed = UI_KEY_ESC;
         else if (kc == 36)
-          c->key_pressed = 13; /* Enter */
+          c->key_pressed = UI_KEY_ENTER;
         else if (kc == 51)
-          c->key_pressed = 8; /* Backspace */
+          c->key_pressed = UI_KEY_BACKSPACE;
         else if (kc == 48)
-          c->key_pressed = 9; /* Tab */
+          c->key_pressed = UI_KEY_TAB;
+        else if (kc == 117)
+          c->key_pressed = UI_KEY_DELETE;
+        else if (kc == 115)
+          c->key_pressed = UI_KEY_HOME;
+        else if (kc == 119)
+          c->key_pressed = UI_KEY_END;
         else if (kc == 126)
-          c->key_pressed = 1001; /* Up */
+          c->key_pressed = UI_KEY_UP;
         else if (kc == 125)
-          c->key_pressed = 1002; /* Down */
+          c->key_pressed = UI_KEY_DOWN;
         else if (kc == 123)
-          c->key_pressed = 1003; /* Left */
+          c->key_pressed = UI_KEY_LEFT;
         else if (kc == 124)
-          c->key_pressed = 1004; /* Right */
+          c->key_pressed = UI_KEY_RIGHT;
+        else if (kc == 111)
+          c->key_pressed = UI_KEY_F12;
         if (mods & (UI_MOD_CTRL | UI_MOD_SUPER)) {
           if (c->key_pressed == 0) {
             NSString *ign = [ev charactersIgnoringModifiers];
@@ -120,16 +179,19 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
               }
             }
           }
-        } else {
+        } else if (c->key_pressed == 0) {
           NSString *chars = [ev characters];
           if (chars && [chars length] > 0) {
-            const char *utf8 = [chars UTF8String];
-            if (utf8 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
-              size_t n = strlen(utf8);
-              if (n > sizeof(c->text_utf8))
-                n = sizeof(c->text_utf8);
-              memcpy(c->text_utf8, utf8, n);
-              c->text_len = (int)n;
+            unichar uch = [chars characterAtIndex:0];
+            if (!(uch >= 0xF700 && uch <= 0xF8FF)) {
+              const char *utf8 = [chars UTF8String];
+              if (utf8 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
+                size_t n = strlen(utf8);
+                if (n > sizeof(c->text_utf8))
+                  n = sizeof(c->text_utf8);
+                memcpy(c->text_utf8, utf8, n);
+                c->text_len = (int)n;
+              }
             }
           }
         }
@@ -148,6 +210,9 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
         c->height = nh;
         c->scale = nsc;
         c->resized = 1;
+        c->first_frame = 1;
+        if ([c->view layer])
+          [[c->view layer] setContents:nil];
         cpu_renderer_resize(c->cpu, (int)(nw * nsc), (int)(nh * nsc));
       }
     }
@@ -173,9 +238,26 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
   }
 }
 
+void cocoa_backend_wait(CocoaBackend *c, int timeout_ms) {
+  (void)c;
+  if (timeout_ms <= 0)
+    return;
+  @autoreleasepool {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)timeout_ms / 1000.0];
+    [NSApp nextEventMatchingMask:NSEventMaskAny
+                       untilDate:until
+                          inMode:NSDefaultRunLoopMode
+                         dequeue:NO];
+  }
+}
+
 void cocoa_backend_render(CocoaBackend *c, const DrawCmd *cmds, int cmd_count,
                           const uint8_t *text_buf, int text_len, UIFrameStats *out_stats) {
+  if (!c || !c->cpu)
+    return;
   cpu_renderer_render(c->cpu, cmds, cmd_count, text_buf, text_len, out_stats);
+  if (!c->first_frame && out_stats && out_stats->dirty_w <= 0 && out_stats->dirty_h <= 0)
+    return;
   int stride_px = 0;
   const uint32_t *px = cpu_renderer_pixels(c->cpu, &stride_px);
   if (!px || !c->view)
@@ -192,15 +274,22 @@ void cocoa_backend_render(CocoaBackend *c, const DrawCmd *cmds, int cmd_count,
   CGImageRelease(img);
   CGDataProviderRelease(prov);
   CGColorSpaceRelease(cs);
+  c->first_frame = 0;
 }
 
 void cocoa_backend_close(CocoaBackend *c) {
   if (!c)
     return;
-  if (c->cpu)
-    cpu_renderer_destroy(c->cpu);
-  if (c->window)
-    [c->window close];
+  @autoreleasepool {
+    if (c->view && [c->view layer])
+      [[c->view layer] setContents:nil];
+    if (c->cpu)
+      cpu_renderer_destroy(c->cpu);
+    if (c->window) {
+      [c->window close];
+      [c->window release];
+    }
+  }
   free(c);
 }
 
@@ -215,19 +304,25 @@ void cocoa_set_window_icon(CocoaBackend *c, int width, int height, const uint8_t
   if (!rgba || width <= 0 || height <= 0 || width > 256 || height > 256)
     return;
   @autoreleasepool {
+    CFDataRef data = CFDataCreate(NULL, rgba, (CFIndex)((size_t)width * (size_t)height * 4u));
+    if (!data)
+      return;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGDataProviderRef prov =
-        CGDataProviderCreateWithData(NULL, rgba, (size_t)width * (size_t)height * 4u, NULL);
+    CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
     CGImageRef img = CGImageCreate((size_t)width, (size_t)height, 8, 32, (size_t)width * 4u, cs,
                                    kCGBitmapByteOrderDefault | kCGImageAlphaLast, prov, NULL, false,
                                    kCGRenderingIntentDefault);
     if (img) {
       NSImage *nsimg = [[NSImage alloc] initWithCGImage:img size:NSMakeSize(width, height)];
-      [NSApp setApplicationIconImage:nsimg];
+      if (nsimg) {
+        [NSApp setApplicationIconImage:nsimg];
+        [nsimg release];
+      }
       CGImageRelease(img);
     }
     CGDataProviderRelease(prov);
     CGColorSpaceRelease(cs);
+    CFRelease(data);
   }
 }
 
@@ -242,31 +337,22 @@ void cocoa_set_window_title(CocoaBackend *c, const char *title) {
 }
 
 void cocoa_set_min_size(CocoaBackend *c, int min_w, int min_h) {
-  if (!c || !c->window)
+  if (!c)
     return;
+  c->min_w = min_w > 0 ? min_w : 0;
+  c->min_h = min_h > 0 ? min_h : 0;
   @autoreleasepool {
-    CGFloat mw = min_w > 0 ? (CGFloat)min_w : 1.0;
-    CGFloat mh = min_h > 0 ? (CGFloat)min_h : 1.0;
-    NSRect frame = [c->window frameRectForContentRect:NSMakeRect(0, 0, mw, mh)];
-    [c->window setMinSize:frame.size];
+    cocoa_apply_size_bounds(c);
   }
 }
 
 void cocoa_set_max_size(CocoaBackend *c, int max_w, int max_h) {
-  if (!c || !c->window)
+  if (!c)
     return;
+  c->max_w = max_w > 0 ? max_w : 0;
+  c->max_h = max_h > 0 ? max_h : 0;
   @autoreleasepool {
-    if (max_w <= 0 && max_h <= 0) {
-      [c->window setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
-      return;
-    }
-    NSRect content = NSMakeRect(0, 0, 100, 100);
-    NSRect frame = [c->window frameRectForContentRect:content];
-    CGFloat dx = frame.size.width - content.size.width;
-    CGFloat dy = frame.size.height - content.size.height;
-    CGFloat xw = max_w > 0 ? (CGFloat)max_w + dx : (CGFloat)FLT_MAX;
-    CGFloat xh = max_h > 0 ? (CGFloat)max_h + dy : (CGFloat)FLT_MAX;
-    [c->window setMaxSize:NSMakeSize(xw, xh)];
+    cocoa_apply_size_bounds(c);
   }
 }
 
@@ -282,6 +368,7 @@ void cocoa_set_resizable(CocoaBackend *c, int resizable) {
       mask &= ~NSWindowStyleMaskResizable;
     }
     [c->window setStyleMask:mask];
+    cocoa_apply_size_bounds(c);
   }
 }
 #endif /* __APPLE__ */

@@ -377,16 +377,20 @@ static void on_kbd_key(void *data, struct wl_proxy *k, uint32_t s, uint32_t t, u
 
   if (w->mods & UI_MOD_CTRL) {
     static const unsigned char evdev_map[58] = {
-        [2] = '1',  [3] = '2',  [4] = '3',  [5] = '4',  [6] = '5',  [7] = '6',
-        [8] = '7',  [9] = '8',  [10] = '9', [11] = '0', [16] = 'Q', [17] = 'W',
-        [18] = 'E', [19] = 'R', [20] = 'T', [21] = 'Y', [22] = 'U', [23] = 'I',
-        [24] = 'O', [25] = 'P', [30] = 'A', [31] = 'S', [32] = 'D', [33] = 'F',
-        [34] = 'G', [35] = 'H', [36] = 'J', [37] = 'K', [38] = 'L', [44] = 'Z',
-        [45] = 'X', [46] = 'C', [47] = 'V', [48] = 'B', [49] = 'N', [50] = 'M',
+        [2] = '1',  [3] = '2',  [4] = '3',  [5] = '4',  [6] = '5',  [7] = '6',  [8] = '7',
+        [9] = '8',  [10] = '9', [11] = '0', [16] = 'Q', [17] = 'W', [18] = 'E', [19] = 'R',
+        [20] = 'T', [21] = 'Y', [22] = 'U', [23] = 'I', [24] = 'O', [25] = 'P', [30] = 'A',
+        [31] = 'S', [32] = 'D', [33] = 'F', [34] = 'G', [35] = 'H', [36] = 'J', [37] = 'K',
+        [38] = 'L', [44] = 'Z', [45] = 'X', [46] = 'C', [47] = 'V', [48] = 'B', [49] = 'N',
+        [50] = 'M', [57] = ' ',
     };
     if (key < 58 && evdev_map[key]) {
       w->key_pressed = (int)evdev_map[key];
     }
+    return;
+  }
+
+  if (w->mods & UI_MOD_ALT) {
     return;
   }
 
@@ -672,7 +676,7 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
   w->wl_lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
   if (!w->wl_lib) {
     snprintf(err, (size_t)err_len, "libwayland-client.so.0 not found");
-    free(w);
+    wayland_backend_close(w);
     return NULL;
   }
 
@@ -709,8 +713,7 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
 
   if (!w->wl_display_connect || !w->wl_proxy_marshal_flags) {
     snprintf(err, (size_t)err_len, "libwayland-client.so.0 too old (needs >= 1.20)");
-    dlclose(w->wl_lib);
-    free(w);
+    wayland_backend_close(w);
     return NULL;
   }
 
@@ -718,8 +721,7 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
   if (!w->display) {
     snprintf(err, (size_t)err_len,
              "Wayland display unavailable (WAYLAND_DISPLAY not set or compositor unreachable)");
-    dlclose(w->wl_lib);
-    free(w);
+    wayland_backend_close(w);
     return NULL;
   }
 
@@ -730,9 +732,7 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
 
   if (!w->compositor || !w->xdg_wm_base || (!use_egl && !w->shm)) {
     snprintf(err, (size_t)err_len, "Wayland compositor missing xdg_wm_base or wl_shm");
-    w->wl_display_disconnect(w->display);
-    dlclose(w->wl_lib);
-    free(w);
+    wayland_backend_close(w);
     return NULL;
   }
 
@@ -756,7 +756,7 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
     w->viewport = w->wl_proxy_marshal_flags(w->viewporter, 1 /* get_viewport */, &wp_viewport_iface,
                                             1, 0, NULL, w->surface);
   }
-  if (w->frac_mgr) {
+  if (w->frac_mgr && w->viewporter) {
     w->frac_scale = w->wl_proxy_marshal_flags(w->frac_mgr, 1 /* get_fractional_scale */,
                                               &wp_fractional_scale_iface, 1, 0, NULL, w->surface);
     if (w->frac_scale)
@@ -809,9 +809,7 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
   if (w->use_vk) {
     w->vk = vk_wl_create(w->display, w->surface, w->phys_w, w->phys_h, vsync, err, err_len);
     if (!w->vk) {
-      w->wl_display_disconnect(w->display);
-      dlclose(w->wl_lib);
-      free(w);
+      wayland_backend_close(w);
       return NULL;
     }
     ui_font_init();
@@ -827,20 +825,14 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
     update_surface_viewport(w);
   } else if (w->use_egl) {
     if (init_wayland_egl(w, err, err_len) != 0) {
-      w->wl_display_disconnect(w->display);
-      dlclose(w->wl_lib);
-      free(w);
+      wayland_backend_close(w);
       return NULL;
     }
   } else {
     w->cpu = cpu_renderer_create(w->phys_w, w->phys_h, threads);
     if (!w->cpu || create_shm_buffers(w) != 0) {
       snprintf(err, (size_t)err_len, "failed to allocate Wayland wl_shm memfd buffers");
-      if (w->cpu)
-        cpu_renderer_destroy(w->cpu);
-      w->wl_display_disconnect(w->display);
-      dlclose(w->wl_lib);
-      free(w);
+      wayland_backend_close(w);
       return NULL;
     }
     snprintf(w->detail, sizeof(w->detail), "Wayland wl_shm dirty-copy (64x32 tiles, %dT SIMD)",
@@ -852,6 +844,14 @@ WaylandBackend *wayland_backend_open(int use_egl, int width, int height, const c
 void wayland_backend_close(WaylandBackend *w) {
   if (!w)
     return;
+  wayland_popup_close(w);
+  if (w->dnd_offer) {
+    if (w->dnd_offer->offer && w->wl_proxy_marshal_flags) {
+      w->wl_proxy_marshal_flags(w->dnd_offer->offer, 2, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    }
+    free(w->dnd_offer);
+    w->dnd_offer = NULL;
+  }
   free(w->clip_own_data);
   if (w->clip_source)
     w->wl_proxy_marshal_flags(w->clip_source, 1, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
@@ -897,13 +897,21 @@ void wayland_backend_close(WaylandBackend *w) {
     w->wl_proxy_marshal_flags(w->text_input, 0 /* destroy */, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
     w->text_input = NULL;
   }
+  if (w->text_input_mgr && w->wl_proxy_marshal_flags) {
+    w->wl_proxy_marshal_flags(w->text_input_mgr, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    w->text_input_mgr = NULL;
+  }
   if (w->use_vk) {
-    vk_wl_destroy(w->vk);
-    w->vk = NULL;
+    if (w->vk) {
+      vk_wl_destroy(w->vk);
+      w->vk = NULL;
+    }
     free(w->vk_img_spans);
     w->vk_img_spans = NULL;
-    cpu_renderer_destroy(w->cpu);
-    w->cpu = NULL;
+    if (w->cpu) {
+      cpu_renderer_destroy(w->cpu);
+      w->cpu = NULL;
+    }
   } else if (w->use_egl) {
     if (w->p_glDeleteTextures) {
       for (int ti = 1; ti < UI_MAX_TEXTURES; ti++) {
@@ -916,7 +924,7 @@ void wayland_backend_close(WaylandBackend *w) {
         if (w->vbo_fence[s])
           w->p_glDeleteSync(w->vbo_fence[s]);
     }
-    if (w->p_eglMakeCurrent)
+    if (w->p_eglMakeCurrent && w->egl_dpy)
       w->p_eglMakeCurrent(w->egl_dpy, NULL, NULL, NULL);
     if (w->p_eglDestroySurface && w->egl_surf)
       w->p_eglDestroySurface(w->egl_dpy, w->egl_surf);
@@ -948,9 +956,64 @@ void wayland_backend_close(WaylandBackend *w) {
       munmap(w->shm_map, w->shm_cap);
     if (w->shm_fd >= 0)
       close(w->shm_fd);
-    cpu_renderer_destroy(w->cpu);
+    if (w->cpu) {
+      cpu_renderer_destroy(w->cpu);
+      w->cpu = NULL;
+    }
   }
-  if (w->display)
+  if (w->frame_cb && w->wl_proxy_destroy) {
+    w->wl_proxy_destroy(w->frame_cb);
+    w->frame_cb = NULL;
+  }
+  if (w->wl_proxy_marshal_flags) {
+    if (w->cursor_dev)
+      w->wl_proxy_marshal_flags(w->cursor_dev, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->cursor_mgr)
+      w->wl_proxy_marshal_flags(w->cursor_mgr, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->toplevel_decor)
+      w->wl_proxy_marshal_flags(w->toplevel_decor, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->decor_mgr)
+      w->wl_proxy_marshal_flags(w->decor_mgr, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->frac_scale)
+      w->wl_proxy_marshal_flags(w->frac_scale, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->frac_mgr)
+      w->wl_proxy_marshal_flags(w->frac_mgr, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->viewport)
+      w->wl_proxy_marshal_flags(w->viewport, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->viewporter)
+      w->wl_proxy_marshal_flags(w->viewporter, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->xdg_toplevel)
+      w->wl_proxy_marshal_flags(w->xdg_toplevel, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->xdg_surface)
+      w->wl_proxy_marshal_flags(w->xdg_surface, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    if (w->surface)
+      w->wl_proxy_marshal_flags(w->surface, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+  }
+  if (w->wl_proxy_destroy) {
+    if (w->data_device)
+      w->wl_proxy_destroy(w->data_device);
+    if (w->data_dev_mgr)
+      w->wl_proxy_destroy(w->data_dev_mgr);
+    if (w->pointer)
+      w->wl_proxy_destroy(w->pointer);
+    if (w->keyboard)
+      w->wl_proxy_destroy(w->keyboard);
+    if (w->seat)
+      w->wl_proxy_destroy(w->seat);
+    for (int i = 0; i < w->output_count; i++) {
+      if (w->outputs[i].proxy)
+        w->wl_proxy_destroy(w->outputs[i].proxy);
+    }
+    if (w->xdg_wm_base)
+      w->wl_proxy_destroy(w->xdg_wm_base);
+    if (w->shm)
+      w->wl_proxy_destroy(w->shm);
+    if (w->compositor)
+      w->wl_proxy_destroy(w->compositor);
+    if (w->registry)
+      w->wl_proxy_destroy(w->registry);
+  }
+  if (w->display && w->wl_display_disconnect)
     w->wl_display_disconnect(w->display);
   if (w->wl_lib)
     dlclose(w->wl_lib);

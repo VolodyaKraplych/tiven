@@ -58,7 +58,8 @@ func (m *MultiWindowManager) OpenDialog(opts DialogOptions) (*SecondaryWindow, e
 	}
 
 	bname := "wayland-shm"
-	if opts.MainBackend == "x11-shm" || opts.MainBackend == "headless" {
+	switch opts.MainBackend {
+	case "x11-shm", "headless", "win32-gdi", "win32", "cocoa", "macos":
 		bname = opts.MainBackend
 	}
 	threads := opts.Threads
@@ -161,12 +162,17 @@ func (m *MultiWindowManager) StepAll(forceRedraw bool) {
 	if len(m.Windows) == 0 {
 		return
 	}
+	n := len(m.Windows)
+	for i := 0; i < n; i++ {
+		m.Windows[i].Step(forceRedraw)
+	}
 	alive := m.Windows[:0]
 	for _, sw := range m.Windows {
-		if sw.Step(forceRedraw) {
+		if sw.Open {
 			alive = append(alive, sw)
 		}
 	}
+	clear(m.Windows[len(alive):])
 	m.Windows = alive
 }
 

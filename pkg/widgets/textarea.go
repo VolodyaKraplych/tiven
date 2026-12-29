@@ -58,7 +58,17 @@ func (ta *TextArea) SetValue(s string) {
 	ta.history.clear()
 }
 
+func (ta *TextArea) ensureDefaults() {
+	if ta.FontSize <= 0 {
+		ta.FontSize = 13
+	}
+	if ta.LineHeight <= 0 {
+		ta.LineHeight = 20
+	}
+}
+
 func (ta *TextArea) clampSelection() {
+	ta.ensureDefaults()
 	n := len(ta.Runes)
 	ta.Cursor = clampTextPos(ta.Cursor, n)
 	ta.SelAnchor = clampTextPos(ta.SelAnchor, n)
@@ -381,6 +391,11 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 	}
 
 	if !ta.Focused {
+		if ta.SelAnchor != ta.Cursor {
+			ta.SelAnchor = ta.Cursor
+			redraw = true
+		}
+		ta.dragging = false
 		ta.history.breakCoalesce()
 		return false, redraw
 	}
@@ -675,16 +690,24 @@ func (ta *TextArea) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Rec
 		trackX := r.X + r.W - 10
 		trackY := r.Y + 8
 		trackH := r.H - 16
-		thumbH := trackH * (r.H / totalH)
-		if thumbH < 24 {
-			thumbH = 24
+		if trackH > 0 {
+			thumbH := trackH * (r.H / totalH)
+			if thumbH < 24 {
+				thumbH = 24
+			}
+			if thumbH > trackH {
+				thumbH = trackH
+			}
+			maxS := totalH - r.H
+			ratio := ta.ScrollY / maxS
+			if ratio < 0 {
+				ratio = 0
+			}
+			if ratio > 1 {
+				ratio = 1
+			}
+			thumbY := trackY + ratio*(trackH-thumbH)
+			u.Rect(trackX, thumbY, 5, thumbH, pal.TextMuted, 0, 0, 2.5, 0)
 		}
-		maxS := totalH - r.H
-		ratio := ta.ScrollY / maxS
-		if ratio > 1 {
-			ratio = 1
-		}
-		thumbY := trackY + ratio*(trackH-thumbH)
-		u.Rect(trackX, thumbY, 5, thumbH, pal.TextMuted, 0, 0, 2.5, 0)
 	}
 }

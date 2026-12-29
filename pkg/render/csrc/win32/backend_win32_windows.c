@@ -33,6 +33,7 @@ typedef struct Win32Backend {
   int decor_mode;
   int is_csd;
   int is_maximized;
+  int first_frame;
   int threads;
   int mouse_x, mouse_y, mouse_down, clicked, right_clicked, scroll_y;
   int key_pressed, mods, text_len, should_close, resized;
@@ -69,7 +70,7 @@ static void win32_enable_dpi_awareness(void) {
         (PFN_SetProcessDpiAwarenessContext)(void *)GetProcAddress(u32,
                                                                   "SetProcessDpiAwarenessContext");
     if (fn) {
-      fn((HANDLE)-4); /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+      fn((HANDLE)(intptr_t)-4); /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
       return;
     }
   }
@@ -125,7 +126,19 @@ static void win32_client_to_window_size(Win32Backend *w, int log_w, int log_h, L
   RECT rc = {0, 0, (LONG)roundf((float)log_w * sc), (LONG)roundf((float)log_h * sc)};
   if (!w->is_csd && w->hwnd) {
     DWORD style = (DWORD)GetWindowLongPtrW(w->hwnd, GWL_STYLE);
-    AdjustWindowRect(&rc, style, FALSE);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    typedef BOOL(WINAPI * PFN_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    PFN_AdjustWindowRectExForDpi adj_dpi =
+        u32 ? (PFN_AdjustWindowRectExForDpi)(void *)GetProcAddress(u32, "AdjustWindowRectExForDpi")
+            : NULL;
+    if (adj_dpi) {
+      UINT dpi = (UINT)roundf(sc * 96.0f);
+      if (dpi < 96)
+        dpi = 96;
+      adj_dpi(&rc, style, FALSE, 0, dpi);
+    } else {
+      AdjustWindowRect(&rc, style, FALSE);
+    }
   }
   *out_w = rc.right - rc.left;
   *out_h = rc.bottom - rc.top;
@@ -203,6 +216,7 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
       w->width = (int)roundf((float)pw / w->scale);
       w->height = (int)roundf((float)ph / w->scale);
       w->resized = 1;
+      w->first_frame = 1;
       if (w->cpu)
         cpu_renderer_resize(w->cpu, pw, ph);
     }
@@ -237,7 +251,7 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     w->right_clicked = 1;
     return 0;
   case WM_MOUSEWHEEL:
-    w->scroll_y += (int)(GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
+    w->scroll_y += -(int)((GET_WHEEL_DELTA_WPARAM(wp) * 44) / WHEEL_DELTA);
     return 0;
   case WM_DROPFILES: {
     HDROP hdrop = (HDROP)wp;
@@ -275,7 +289,8 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
   case WM_SYSKEYDOWN: {
     w->mods = ((GetKeyState(VK_SHIFT) & 0x8000) ? UI_MOD_SHIFT : 0) |
               ((GetKeyState(VK_CONTROL) & 0x8000) ? UI_MOD_CTRL : 0) |
-              ((GetKeyState(VK_MENU) & 0x8000) ? UI_MOD_ALT : 0);
+              ((GetKeyState(VK_MENU) & 0x8000) ? UI_MOD_ALT : 0) |
+              (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) ? UI_MOD_SUPER : 0);
     switch (wp) {
     case VK_ESCAPE:
       w->key_pressed = UI_KEY_ESC;
@@ -310,13 +325,16 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case VK_END:
       w->key_pressed = UI_KEY_END;
       break;
+    case VK_F12:
+      w->key_pressed = UI_KEY_F12;
+      break;
     default:
-      /* VK 'A'..'Z' and '0'..'9' are layout-independent physical keys on Windows.
-         So Ctrl+K, Ctrl+B, Ctrl+I, Ctrl+P, Ctrl+N work identically on EN and UA layouts. */
-      if (wp >= 'A' && wp <= 'Z') {
-        w->key_pressed = (int)(wp - 'A' + 'a');
-      } else if (wp >= '0' && wp <= '9') {
-        w->key_pressed = (int)wp;
+      if (w->mods & (UI_MOD_CTRL | UI_MOD_ALT | UI_MOD_SUPER)) {
+        if (wp >= 'A' && wp <= 'Z') {
+          w->key_pressed = (int)(wp - 'A' + 'a');
+        } else if (wp >= '0' && wp <= '9') {
+          w->key_pressed = (int)wp;
+        }
       }
       break;
     }
@@ -408,7 +426,16 @@ Win32Backend *win32_backend_open(int width, int height, const char *title, int t
 
   SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, (LONG_PTR)w);
   w->hdc = GetDC(w->hwnd);
+  w->first_frame = 1;
   w->cpu = cpu_renderer_create(w->phys_w, w->phys_h, w->threads);
+  if (!w->cpu) {
+    snprintf(err, (size_t)err_len, "CPU renderer creation failed");
+    if (w->hdc)
+      ReleaseDC(w->hwnd, w->hdc);
+    DestroyWindow(w->hwnd);
+    free(w);
+    return NULL;
+  }
   snprintf(w->detail, sizeof(w->detail),
            "Windows Win32 GDI Dirty-DIB (64x32 tiles, %dT SIMD, %.2fx DPI)", w->threads, w->scale);
   return w;
@@ -451,7 +478,13 @@ void win32_backend_wait(Win32Backend *w, int timeout_ms) {
 
 void win32_backend_render(Win32Backend *w, const DrawCmd *cmds, int cmd_count,
                           const uint8_t *text_buf, int text_len, UIFrameStats *out_stats) {
+  if (!w || !w->cpu)
+    return;
   cpu_renderer_render(w->cpu, cmds, cmd_count, text_buf, text_len, out_stats);
+  if (!w->first_frame && out_stats && out_stats->dirty_w <= 0 && out_stats->dirty_h <= 0) {
+    out_stats->present_ms = 0.0;
+    return;
+  }
   double p0 = win32_now_ms();
   int stride_px = 0;
   const uint32_t *px = cpu_renderer_pixels(w->cpu, &stride_px);
@@ -467,7 +500,7 @@ void win32_backend_render(Win32Backend *w, const DrawCmd *cmds, int cmd_count,
   bmi.bmiHeader.biBitCount = 32;
   bmi.bmiHeader.biCompression = BI_RGB;
 
-  if (out_stats && out_stats->dirty_w > 0 && out_stats->dirty_h > 0 &&
+  if (!w->first_frame && out_stats && out_stats->dirty_w > 0 && out_stats->dirty_h > 0 &&
       (out_stats->dirty_w < w->phys_w || out_stats->dirty_h < w->phys_h)) {
     int dx = out_stats->dirty_x;
     int dy = out_stats->dirty_y;
@@ -480,6 +513,7 @@ void win32_backend_render(Win32Backend *w, const DrawCmd *cmds, int cmd_count,
     SetDIBitsToDevice(w->hdc, 0, 0, (DWORD)w->phys_w, (DWORD)w->phys_h, 0, 0, 0, (UINT)w->phys_h,
                       px, &bmi, DIB_RGB_COLORS);
   }
+  w->first_frame = 0;
   if (out_stats)
     out_stats->present_ms = win32_now_ms() - p0;
 }
@@ -623,7 +657,11 @@ int win32_clipboard_set(Win32Backend *w, const char *utf8, int len) {
     return -1;
   }
   EmptyClipboard();
-  SetClipboardData(CF_UNICODETEXT, hmem);
+  if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+    GlobalFree(hmem);
+    CloseClipboard();
+    return -1;
+  }
   CloseClipboard();
   return 0;
 }

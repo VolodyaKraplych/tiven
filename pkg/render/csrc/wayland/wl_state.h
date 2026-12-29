@@ -23,8 +23,10 @@
 
 typedef struct WlWindowState {
   int width, height;                  /* current logical DIP size */
-  int min_w, min_h;                   /* logical minimum size (>= 1) */
-  int max_w, max_h;                   /* logical maximum size (0 = unconstrained) */
+  int min_w, min_h;                   /* active logical minimum size (>= 1) */
+  int max_w, max_h;                   /* active logical maximum size (0 = unconstrained) */
+  int user_min_w, user_min_h;         /* user-configured minimum preserved across toggles */
+  int user_max_w, user_max_h;         /* user-configured maximum preserved across toggles */
   int resizable;                      /* 1 = resizable, 0 = fixed-size */
   int saved_normal_w, saved_normal_h; /* last normal (non-max/full/tiled) logical size */
   int pending_w, pending_h;
@@ -69,6 +71,10 @@ static inline void wl_state_init(WlWindowState *st, int w, int h, int min_w, int
   st->min_h = mh;
   st->max_w = 0;
   st->max_h = 0;
+  st->user_min_w = mw;
+  st->user_min_h = mh;
+  st->user_max_w = 0;
+  st->user_max_h = 0;
   st->resizable = 1;
   st->saved_normal_w = w;
   st->saved_normal_h = h;
@@ -94,20 +100,28 @@ static inline void wl_state_set_min_size(WlWindowState *st, int min_w, int min_h
   if (!st)
     return;
   if (min_w > 0)
-    st->min_w = min_w;
+    st->user_min_w = min_w;
   if (min_h > 0)
-    st->min_h = min_h;
-  if (st->min_w < 1)
-    st->min_w = 1;
-  if (st->min_h < 1)
-    st->min_h = 1;
+    st->user_min_h = min_h;
+  if (st->user_min_w < 1)
+    st->user_min_w = 1;
+  if (st->user_min_h < 1)
+    st->user_min_h = 1;
+  if (st->resizable) {
+    st->min_w = st->user_min_w;
+    st->min_h = st->user_min_h;
+  }
 }
 
 static inline void wl_state_set_max_size(WlWindowState *st, int max_w, int max_h) {
   if (!st)
     return;
-  st->max_w = max_w > 0 ? max_w : 0;
-  st->max_h = max_h > 0 ? max_h : 0;
+  st->user_max_w = max_w > 0 ? max_w : 0;
+  st->user_max_h = max_h > 0 ? max_h : 0;
+  if (st->resizable) {
+    st->max_w = st->user_max_w;
+    st->max_h = st->user_max_h;
+  }
 }
 
 static inline void wl_state_set_resizable(WlWindowState *st, int resizable) {
@@ -125,12 +139,10 @@ static inline void wl_state_set_resizable(WlWindowState *st, int resizable) {
     st->is_maximized = 0;
     st->pending_maximized = 0;
   } else {
-    st->max_w = 0;
-    st->max_h = 0;
-    if (st->min_w >= st->width)
-      st->min_w = st->width < 320 ? st->width : 320;
-    if (st->min_h >= st->height)
-      st->min_h = st->height < 240 ? st->height : 240;
+    st->min_w = st->user_min_w > 0 ? st->user_min_w : (st->width < 320 ? st->width : 320);
+    st->min_h = st->user_min_h > 0 ? st->user_min_h : (st->height < 240 ? st->height : 240);
+    st->max_w = st->user_max_w;
+    st->max_h = st->user_max_h;
   }
 }
 

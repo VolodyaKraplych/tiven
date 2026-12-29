@@ -409,6 +409,11 @@ func ResolveTheme(th *ThemePalette) *ThemePalette {
 	return &darkPalette
 }
 
+// ResolveLightTheme returns the read-only built-in light palette without copying.
+func ResolveLightTheme() *ThemePalette {
+	return &lightPalette
+}
+
 // DetectOSTheme resolves --theme=auto|dark|light using KDE RGB luminance, XDG Desktop Portal, GTK-4/3, and gsettings.
 // Returns (isLight, sourceLabel).
 func DetectOSTheme(flagMode string) (bool, string) {

@@ -92,7 +92,7 @@ func (cb *Checkbox) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Rec
 		render.DrawIcon(u, "check", bx+2.5, by+2.5, 14, pal.AccentText)
 	}
 
-	_, th := render.MeasureText("AgЇ", core.FontSans, 13, u.Scale)
+	th := render.LineHeight(core.FontSans, 13, u.Scale)
 	labelCol := pal.TextSecondary
 	if cb.Disabled {
 		labelCol = pal.TextMuted
@@ -150,7 +150,10 @@ func (tg *Toggle) StepAnim(dt float32) bool {
 func (tg *Toggle) Update(r core.Rect, in *core.InputSnapshot) (changed bool, redraw bool) {
 	tg.ensureInit()
 	if tg.Disabled {
-		tg.Hovered = false
+		if tg.Hovered {
+			tg.Hovered = false
+			return false, true
+		}
 		return false, false
 	}
 	hov := r.Contains(float32(in.MouseX), float32(in.MouseY))
@@ -205,7 +208,7 @@ func (tg *Toggle) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Rect,
 	ty := r.Y + (r.H-trackH)*0.5
 
 	if tg.Label != "" {
-		_, th := render.MeasureText("AgЇ", core.FontSans, 13, u.Scale)
+		th := render.LineHeight(core.FontSans, 13, u.Scale)
 		labelCol := pal.TextSecondary
 		if tg.Disabled {
 			labelCol = pal.TextMuted

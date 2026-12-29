@@ -41,6 +41,7 @@ func RegisterSVGIconViewBox(name, pathData string, vbW, vbH float32) {
 	next := maps.Clone(initSVGIconsLocked())
 	next[name] = svgIconEntry{path: p, vbW: vbW, vbH: vbH}
 	compiledSVGIcons.Store(&next)
+	hasCustomIcons.Store(true)
 	svgIconMu.Unlock()
 }
 
@@ -147,6 +148,7 @@ func RegisterSVGIconBytes(name string, svg []byte) error {
 	next := maps.Clone(initSVGIconsLocked())
 	next[name] = svgIconEntry{path: combined, vbW: vbW, vbH: vbH}
 	compiledSVGIcons.Store(&next)
+	hasCustomIcons.Store(true)
 	svgIconMu.Unlock()
 	return nil
 }

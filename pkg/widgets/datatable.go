@@ -38,6 +38,25 @@ type TableRow struct {
 	BadgeColor uint32
 }
 
+type dtColLayout struct {
+	x     float32
+	w     float32
+	align TextAlign
+	mono  bool
+	badge bool
+}
+
+type dtCellCacheEntry struct {
+	src    string
+	txt    string
+	tw     float32
+	colW   int
+	scaleI int
+	fid    core.FontID
+	fontSz int
+	valid  bool
+}
+
 type DataTable struct {
 	Columns       []TableColumn
 	Rows          []TableRow
@@ -62,6 +81,7 @@ type DataTable struct {
 	dropRowTarget int
 	dragRowStartY float32
 	draggingRow   bool
+	cellCache     []dtCellCacheEntry
 }
 
 func NewDataTable(cols []TableColumn, rows []TableRow) *DataTable {
@@ -109,12 +129,19 @@ func (dt *DataTable) Rebuild() {
 		col := dt.SortCol
 		asc := dt.SortAsc
 		slices.SortStableFunc(dt.visible, func(a, b int) int {
-			ra := dt.Rows[a]
-			rb := dt.Rows[b]
+			ra := &dt.Rows[a]
+			rb := &dt.Rows[b]
+			aNum := col < len(ra.HasNumeric) && col < len(ra.Numeric) && ra.HasNumeric[col]
+			bNum := col < len(rb.HasNumeric) && col < len(rb.Numeric) && rb.HasNumeric[col]
 			var c int
-			if col < len(ra.HasNumeric) && col < len(rb.HasNumeric) && ra.HasNumeric[col] && rb.HasNumeric[col] {
+			switch {
+			case aNum && bNum:
 				c = cmp.Compare(ra.Numeric[col], rb.Numeric[col])
-			} else {
+			case aNum:
+				c = -1
+			case bNum:
+				c = 1
+			default:
 				va, vb := "", ""
 				if col < len(ra.Cells) {
 					va = strings.ToLower(ra.Cells[col])
@@ -194,7 +221,9 @@ func (dt *DataTable) Update(r core.Rect, in *core.InputSnapshot, speedMul float3
 
 	// Active column width dragging
 	if dt.draggingCol >= 0 {
-		if in.MouseDown {
+		if dt.draggingCol >= len(dt.Columns) {
+			dt.draggingCol = -1
+		} else if in.MouseDown {
 			dx := mx - dt.dragStartX
 			nw := dt.dragStartW + dx
 			minW := dt.Columns[dt.draggingCol].MinWidth
@@ -212,9 +241,10 @@ func (dt *DataTable) Update(r core.Rect, in *core.InputSnapshot, speedMul float3
 				redraw = true
 			}
 			return false, false, redraw
+		} else {
+			dt.draggingCol = -1
+			redraw = true
 		}
-		dt.draggingCol = -1
-		redraw = true
 	}
 
 	// Header hit-testing: resize handle (6px around divider) vs column sort click
@@ -275,13 +305,14 @@ func (dt *DataTable) Update(r core.Rect, in *core.InputSnapshot, speedMul float3
 			dt.dropRowTarget = -1
 		}
 	}
+	wasDraggingRow := dt.draggingRow
 	if dt.Reorderable && dt.dragRowStart >= 0 {
 		if in.MouseDown {
 			if !dt.draggingRow && (my-dt.dragRowStartY > 6 || dt.dragRowStartY-my > 6) {
 				dt.draggingRow = true
 				dt.dragRowIdx = dt.dragRowStart
 			}
-			if dt.draggingRow {
+			if dt.draggingRow && len(dt.visible) > 0 {
 				localY := my - bodyR.Y + dt.Scroll.OffsetY
 				tgt := max(0, min(int(localY/dt.RowHeight), len(dt.visible)-1))
 				if tgt != dt.dropRowTarget {
@@ -290,7 +321,9 @@ func (dt *DataTable) Update(r core.Rect, in *core.InputSnapshot, speedMul float3
 				}
 			}
 		} else {
-			if dt.draggingRow && dt.dragRowIdx >= 0 && dt.dropRowTarget >= 0 && dt.dragRowIdx != dt.dropRowTarget {
+			if dt.draggingRow && dt.dragRowIdx >= 0 && dt.dropRowTarget >= 0 &&
+				dt.dragRowIdx < len(dt.visible) && dt.dropRowTarget < len(dt.visible) &&
+				dt.dragRowIdx != dt.dropRowTarget {
 				fromRow := dt.visible[dt.dragRowIdx]
 				toRow := dt.visible[dt.dropRowTarget]
 				if fromRow != toRow && fromRow >= 0 && toRow >= 0 && fromRow < len(dt.Rows) && toRow < len(dt.Rows) {
@@ -325,7 +358,7 @@ func (dt *DataTable) Update(r core.Rect, in *core.InputSnapshot, speedMul float3
 		idx := int(localY / dt.RowHeight)
 		if idx >= 0 && idx < len(dt.visible) {
 			newHovRow = idx
-			if in.Clicked && !dt.draggingRow {
+			if in.Clicked && !wasDraggingRow {
 				dt.SelectedID = dt.Rows[dt.visible[idx]].ID
 				changed = true
 				redraw = true
@@ -339,7 +372,42 @@ func (dt *DataTable) Update(r core.Rect, in *core.InputSnapshot, speedMul float3
 	return changed, scrolled, redraw
 }
 
+func (dt *DataTable) cellTruncated(rowIdx, colIdx int, val string, fid core.FontID, fontSz int, maxW, scale float32) (string, float32) {
+	nCols := len(dt.Columns)
+	if nCols == 0 || rowIdx < 0 || colIdx < 0 || colIdx >= nCols {
+		t, w, _ := truncateTextMeasured(val, fid, fontSz, maxW, scale)
+		return t, w
+	}
+	need := len(dt.Rows) * nCols
+	if cap(dt.cellCache) < need {
+		dt.cellCache = make([]dtCellCacheEntry, need)
+	} else if len(dt.cellCache) < need {
+		dt.cellCache = dt.cellCache[:need]
+	}
+	idx := rowIdx*nCols + colIdx
+	colWi := int(maxW)
+	scaleI := int(scale * 100)
+	e := &dt.cellCache[idx]
+	if e.valid && e.src == val && e.colW == colWi && e.scaleI == scaleI && e.fid == fid && e.fontSz == fontSz {
+		return e.txt, e.tw
+	}
+	t, w, _ := truncateTextMeasured(val, fid, fontSz, maxW, scale)
+	e.src = val
+	e.txt = t
+	e.tw = w
+	e.colW = colWi
+	e.scaleI = scaleI
+	e.fid = fid
+	e.fontSz = fontSz
+	e.valid = true
+	return t, w
+}
+
 func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect, accent uint32, allowBlit bool) {
+	if dt == nil || u == nil {
+		return
+	}
+	sv := dt.ensureScroll()
 	th = core.ResolveTheme(th)
 	// Outer frame
 	u.Rect(r.X, r.Y, r.W, r.H, th.Surface, th.SurfaceBot, th.Border, 10, 1.25)
@@ -350,8 +418,21 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 
 	u.PushClip(r.X+1, r.Y+1, r.W-2, dt.HeaderH-1)
 	cx := r.X
-	_, hdrTextH := render.MeasureText("AgЇ", core.FontBold, 12, u.Scale)
-	for i, col := range dt.Columns {
+	hdrTextH := render.LineHeight(core.FontBold, 12, u.Scale)
+	var colStack [32]dtColLayout
+	nCols := len(dt.Columns)
+	cols := colStack[:0]
+	if nCols <= len(colStack) {
+		cols = colStack[:nCols]
+	} else {
+		cols = make([]dtColLayout, nCols)
+	}
+	bodyR := core.Rect{X: r.X + 1, Y: r.Y + dt.HeaderH, W: r.W - 2, H: r.H - dt.HeaderH - 1}
+	bxCur := bodyR.X
+	for i := range dt.Columns {
+		col := &dt.Columns[i]
+		cols[i] = dtColLayout{x: bxCur, w: col.Width, align: col.Align, mono: col.Monospace, badge: col.IsBadge}
+		bxCur += col.Width
 		if i == dt.hoverCol && dt.resizeCol < 0 && col.Sortable {
 			u.Rect(cx+1, r.Y+2, col.Width-2, dt.HeaderH-4, th.TabHoverBg, 0, 0, 5, 0)
 		}
@@ -391,19 +472,20 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 	u.PopClip()
 
 	// Virtualized scrollable body
-	bodyR := core.Rect{X: r.X + 1, Y: r.Y + dt.HeaderH, W: r.W - 2, H: r.H - dt.HeaderH - 1}
-	dt.Scroll.Begin(u, bodyR, allowBlit)
+	sv.Begin(u, bodyR, allowBlit)
 
-	firstIdx := max(int(dt.Scroll.OffsetY/dt.RowHeight), 0)
+	firstIdx := max(int(sv.OffsetY/dt.RowHeight), 0)
 	maxVisible := int(bodyR.H/dt.RowHeight) + 2
 	lastIdx := min(firstIdx+maxVisible, len(dt.visible))
 
-	_, cellTextH := render.MeasureText("AgЇ", core.FontSans, 12, u.Scale)
-	rowW := bodyR.W - dt.Scroll.ScrollbarW - 6
+	cellTextH := render.LineHeight(core.FontSans, 12, u.Scale)
+	badgeTextH := render.LineHeight(core.FontMono, 10, u.Scale)
+	rowW := bodyR.W - sv.ScrollbarW - 6
 
 	for vi := firstIdx; vi < lastIdx; vi++ {
-		row := dt.Rows[dt.visible[vi]]
-		ry := bodyR.Y + float32(vi)*dt.RowHeight - dt.Scroll.OffsetY
+		rawIdx := dt.visible[vi]
+		row := &dt.Rows[rawIdx]
+		ry := bodyR.Y + float32(vi)*dt.RowHeight - sv.OffsetY
 
 		isSel := row.ID == dt.SelectedID
 		isHov := vi == dt.hoverRow
@@ -424,49 +506,48 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 			u.Rect(bodyR.X, ry+3, 3, dt.RowHeight-6, accent, 0, 0, 1.5, 0)
 		}
 
-		x := bodyR.X
-		for ci, col := range dt.Columns {
-			if x >= bodyR.X+rowW {
+		for ci := range cols {
+			cl := &cols[ci]
+			if cl.x >= bodyR.X+rowW {
 				break
 			}
 			val := ""
 			if ci < len(row.Cells) {
 				val = row.Cells[ci]
 			}
-			if col.IsBadge && val != "" {
+			if cl.badge && val != "" {
 				bc := row.BadgeColor
 				if bc == 0 {
 					bc = accent
 				}
-				bw := col.Width - 16
+				bw := cl.w - 16
 				if bw > 92 {
 					bw = 92
 				}
 				if bw > 28 {
-					bx := x + 8
+					bx := cl.x + 8
 					by := ry + (dt.RowHeight-20)*0.5
 					u.Rect(bx, by, bw, 20, th.ChipBg, 0, bc, 10, 1.0)
-					btxt, btw, bth := truncateTextMeasured(val, core.FontMono, 10, bw-10, u.Scale)
-					u.Text(bx+(bw-btw)*0.5, by+(20-bth)*0.5, core.FontMono, 10, bc, btxt)
+					btxt, btw := dt.cellTruncated(rawIdx, ci, val, core.FontMono, 10, bw-10, u.Scale)
+					u.Text(bx+(bw-btw)*0.5, by+(20-badgeTextH)*0.5, core.FontMono, 10, bc, btxt)
 				}
 			} else {
 				fid := core.FontSans
 				fg := th.TextPrimary
-				if col.Monospace {
+				if cl.mono {
 					fid = core.FontMono
 					fg = th.TextSecondary
 				}
-				txt, tw, _ := truncateTextMeasured(val, fid, 12, col.Width-18, u.Scale)
-				tx := x + 10
-				switch col.Align {
+				txt, tw := dt.cellTruncated(rawIdx, ci, val, fid, 12, cl.w-18, u.Scale)
+				tx := cl.x + 10
+				switch cl.align {
 				case AlignRight:
-					tx = x + col.Width - tw - 10
+					tx = cl.x + cl.w - tw - 10
 				case AlignCenter:
-					tx = x + (col.Width-tw)*0.5
+					tx = cl.x + (cl.w-tw)*0.5
 				}
 				u.Text(tx, ry+(dt.RowHeight-cellTextH)*0.5, fid, 12, fg, txt)
 			}
-			x += col.Width
 		}
 		if dt.draggingRow && dt.dropRowTarget == vi {
 			iy := ry
@@ -477,7 +558,7 @@ func (dt *DataTable) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rec
 		}
 	}
 
-	dt.Scroll.End(u, th, bodyR, accent)
+	sv.End(u, th, bodyR, accent)
 }
 
 // ExportData returns headers and currently visible rows for CSV export.
@@ -521,16 +602,17 @@ func (dt *DataTable) SelectRelative(delta int, viewH float32) bool {
 	}
 	dt.SelectedID = newID
 	// Keep selected row visible
+	sv := dt.ensureScroll()
 	rowTop := float32(next) * dt.RowHeight
 	rowBot := rowTop + dt.RowHeight
 	bodyH := viewH - dt.HeaderH
 	if bodyH > dt.RowHeight {
-		if rowTop < dt.Scroll.TargetY {
-			dt.Scroll.TargetY = rowTop
-		} else if rowBot > dt.Scroll.TargetY+bodyH {
-			dt.Scroll.TargetY = rowBot - bodyH
+		if rowTop < sv.TargetY {
+			sv.TargetY = rowTop
+		} else if rowBot > sv.TargetY+bodyH {
+			sv.TargetY = rowBot - bodyH
 		}
-		dt.Scroll.Clamp(bodyH)
+		sv.Clamp(bodyH)
 	}
 	return true
 }

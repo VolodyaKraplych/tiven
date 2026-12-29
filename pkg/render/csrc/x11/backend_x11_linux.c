@@ -3,6 +3,8 @@
 #include "../common/ui_common.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,6 +209,7 @@ typedef struct X11Backend {
   int (*XDestroyWindow)(Display *, XID);
   int (*XPending)(Display *);
   int (*XNextEvent)(Display *, XEventLite *);
+  int (*XConnectionNumber)(Display *);
   int (*XFlush)(Display *);
   int (*XSync)(Display *, Bool);
   XImageLite *(*XCreateImage)(Display *, Visual *, unsigned int, int, int, char *, unsigned int,
@@ -227,7 +230,10 @@ static void destroy_ximage(X11Backend *x) {
   if (!x->img)
     return;
   if (x->use_shm) {
-    x->XShmDetach(x->dpy, &x->shm_info);
+    if (x->XShmDetach)
+      x->XShmDetach(x->dpy, &x->shm_info);
+    if (x->XSync)
+      x->XSync(x->dpy, 0);
     if (x->shm_info.shmaddr && x->shm_info.shmaddr != (char *)-1)
       shmdt(x->shm_info.shmaddr);
     if (x->shm_info.shmid >= 0)
@@ -331,6 +337,8 @@ static int create_ximage(X11Backend *x) {
           x->shm_info.readOnly = 0;
           if (x->XShmAttach(x->dpy, &x->shm_info)) {
             x->XSync(x->dpy, 0);
+            shmctl(x->shm_info.shmid, IPC_RMID, NULL);
+            x->shm_info.shmid = -1;
             x->first_frame = 1;
             return 0;
           }
@@ -394,6 +402,7 @@ X11Backend *x11_backend_open(int width, int height, const char *title, int threa
   x->XDestroyWindow = dlsym(x->x11_lib, "XDestroyWindow");
   x->XPending = dlsym(x->x11_lib, "XPending");
   x->XNextEvent = dlsym(x->x11_lib, "XNextEvent");
+  x->XConnectionNumber = dlsym(x->x11_lib, "XConnectionNumber");
   x->XFlush = dlsym(x->x11_lib, "XFlush");
   x->XSync = dlsym(x->x11_lib, "XSync");
   x->XCreateImage = dlsym(x->x11_lib, "XCreateImage");
@@ -486,6 +495,9 @@ X11Backend *x11_backend_open(int width, int height, const char *title, int threa
 
 void x11_backend_poll(X11Backend *x, UIInputState *out) {
   int resized = 0;
+  int has_cfg = 0;
+  int cfg_w = x->width;
+  int cfg_h = x->height;
 
   while (x->XPending(x->dpy) > 0) {
     XEventLite ev;
@@ -549,14 +561,10 @@ void x11_backend_poll(X11Backend *x, UIInputState *out) {
     } else if (ev.type == X_Expose) {
       x->first_frame = 1;
     } else if (ev.type == X_ConfigureNotify) {
-      if (ev.config.width > 0 && ev.config.height > 0 &&
-          (ev.config.width != x->width || ev.config.height != x->height)) {
-        x->width = ev.config.width;
-        x->height = ev.config.height;
-        cpu_renderer_resize(x->cpu, x->width, x->height);
-        cpu_renderer_invalidate(x->cpu);
-        create_ximage(x);
-        resized = 1;
+      if (ev.config.width > 0 && ev.config.height > 0) {
+        cfg_w = ev.config.width;
+        cfg_h = ev.config.height;
+        has_cfg = 1;
       }
     } else if (ev.type == X_ClientMessage) {
       Atom mt = ev.client.message_type;
@@ -690,6 +698,15 @@ void x11_backend_poll(X11Backend *x, UIInputState *out) {
     }
   }
 
+  if (has_cfg && (cfg_w != x->width || cfg_h != x->height)) {
+    x->width = cfg_w;
+    x->height = cfg_h;
+    cpu_renderer_resize(x->cpu, x->width, x->height);
+    cpu_renderer_invalidate(x->cpu);
+    create_ximage(x);
+    resized = 1;
+  }
+
   out->mouse_x = x->mouse_x;
   out->mouse_y = x->mouse_y;
   out->mouse_down = x->mouse_down;
@@ -726,8 +743,24 @@ int x11_dnd_take(X11Backend *x, char *out_buf, int out_cap) {
   return cp;
 }
 
+void x11_backend_wait(X11Backend *x, int timeout_ms) {
+  if (!x || !x->dpy || timeout_ms <= 0)
+    return;
+  if (x->XPending && x->XPending(x->dpy) > 0)
+    return;
+  if (!x->XConnectionNumber)
+    return;
+  struct pollfd pfd = {.fd = x->XConnectionNumber(x->dpy), .events = POLLIN, .revents = 0};
+  int ret;
+  do {
+    ret = poll(&pfd, 1, timeout_ms);
+  } while (ret < 0 && errno == EINTR);
+}
+
 void x11_backend_render(X11Backend *x, const DrawCmd *cmds, int cmd_count, const uint8_t *text_buf,
                         int text_len, UIFrameStats *out_stats) {
+  if (!x || !x->cpu || !x->img)
+    return;
   cpu_renderer_render(x->cpu, cmds, cmd_count, text_buf, text_len, out_stats);
   double tp0 = x11_now_ms();
   if ((out_stats->dirty_w > 0 && out_stats->dirty_h > 0) || x->first_frame) {

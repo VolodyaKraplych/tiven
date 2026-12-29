@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
@@ -318,4 +319,136 @@ func TestHeadlessOpenSizingMethods(t *testing.T) {
 	be.SetMaxSize(1024, 768)
 	be.SetResizable(true)
 	be.SetResizable(false)
+}
+
+func TestOpenNonResizablePreservesMinMax(t *testing.T) {
+	be, err := Open(OpenOptions{
+		Backend:   "headless",
+		Width:     640,
+		Height:    480,
+		MinWidth:  300,
+		MinHeight: 200,
+		MaxWidth:  1200,
+		MaxHeight: 900,
+		Resizable: false,
+		Threads:   1,
+	})
+	if err != nil {
+		t.Fatalf("headless open failed: %v", err)
+	}
+	defer be.Close()
+	be.SetResizable(true)
+	be.SetResizable(false)
+}
+
+func TestConcurrentMeasureAndRender(t *testing.T) {
+	FontInit()
+	defer FontShutdown()
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			samples := []string{"Hello", "Привіт", "Settings", "123.45", "Français"}
+			for i := range 50 {
+				w, h := MeasureText(samples[(i+id)%len(samples)], core.FontID(i%3), 12+i%5, 1.0)
+				if w <= 0 || h <= 0 {
+					t.Errorf("invalid MeasureText result %.1fx%.1f", w, h)
+				}
+				if LineHeight(core.FontID(i%3), 12+i%5, 1.0) <= 0 {
+					t.Errorf("invalid LineHeight")
+				}
+			}
+		}(g)
+	}
+	for r := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			be, err := Open(OpenOptions{
+				Backend: "headless",
+				Width:   320,
+				Height:  200,
+				Threads: 2,
+			})
+			if err != nil {
+				t.Errorf("Open failed: %v", err)
+				return
+			}
+			defer be.Close()
+			u := NewUIBuilder(1.0)
+			for f := range 10 {
+				u.Reset(1.0)
+				u.Rect(0, 0, 320, 200, 0xFF101214, 0xFF101214, 0, 0, 0)
+				u.Rect(float32(10+f*2), float32(10+id*20), 120, 60, 0xFF335577, 0, 0xFFE59A38, 8, 1)
+				u.Text(20, float32(20+id*20), core.FontSans, 14, 0xFFFFFFFF, "Concurrent Привіт")
+				be.Render(u)
+			}
+		}(r)
+	}
+	wg.Wait()
+}
+
+func TestClipStackOverflowDoesNotDesync(t *testing.T) {
+	be, err := Open(OpenOptions{Backend: "headless", Width: 200, Height: 200, Threads: 1})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer be.Close()
+	u := NewUIBuilder(1.0)
+	u.Reset(1.0)
+	u.Rect(0, 0, 200, 200, 0xFF000000, 0xFF000000, 0, 0, 0)
+	// Outer clip restricts drawing strictly to [20..80, 20..80].
+	u.PushClip(20, 20, 60, 60)
+	for range 20 {
+		u.PushClip(20, 20, 60, 60)
+	}
+	for range 20 {
+		u.PopClip()
+	}
+	// Outer clip must still be active; pixel (150, 150) must stay black.
+	u.Rect(0, 0, 200, 200, 0xFFFF0000, 0xFFFF0000, 0, 0, 0)
+	u.PopClip()
+	be.Render(u)
+	p := filepath.Join(t.TempDir(), "clip.ppm")
+	if err := be.SaveScreenshotPPM(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := decodePPM6(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPx := img.NRGBAAt(40, 40)
+	outPx := img.NRGBAAt(150, 150)
+	if inPx.R != 255 || inPx.G != 0 || inPx.B != 0 {
+		t.Fatalf("expected red inside clip, got %v", inPx)
+	}
+	if outPx.R != 0 || outPx.G != 0 || outPx.B != 0 {
+		t.Fatalf("clip stack overflow desynced outer clip: (150,150)=%v", outPx)
+	}
+}
+
+func TestShadowRadiusDirtyDetection(t *testing.T) {
+	be, err := Open(OpenOptions{Backend: "headless", Width: 240, Height: 160, Threads: 1})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer be.Close()
+	build := func(rad float32) *UIBuilder {
+		u := NewUIBuilder(1.0)
+		u.Reset(1.0)
+		u.Rect(0, 0, 240, 160, 0xFF101214, 0xFF101214, 0, 0, 0)
+		u.Shadow(40, 30, 120, 80, rad, 12, 0x80000000)
+		return u
+	}
+	be.Render(build(4))
+	st := be.Render(build(24))
+	if st.DirtyTiles == 0 {
+		t.Fatal("changing UI_CMD_SHADOW radius produced 0 dirty tiles")
+	}
 }

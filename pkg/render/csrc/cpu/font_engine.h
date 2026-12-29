@@ -33,16 +33,21 @@ typedef struct {
   float width;
   float height;
   float ascent;
-  ShapedGlyph glyphs[FONT_MAX_SHAPED_GLYPHS];
+  uint64_t hash;
+  uint8_t monotonic;
+  const ShapedGlyph *glyphs;
 } ShapedRun;
 
-/* Internal C API used by renderer_cpu.c and backend_wayland.c (EGL) */
+/* Internal C API used by renderer_cpu.c, backend_wayland.c (EGL), and backend_android.c */
 int font_engine_is_active(void);
 const uint8_t *font_atlas_pixels(int *out_w, int *out_h);
 uint32_t font_atlas_version(void);
 uint32_t font_atlas_reset_gen(void);
 void font_begin_frame(void);
 void font_atlas_dirty_rows(int *out_y0, int *out_y1);
+void font_shape_batch_begin(void);
+const ShapedRun *font_shape_text_locked(const uint8_t *utf8, int len, int font_id, int px_size);
+void font_shape_batch_end(void);
 
 /*
  * Shape UTF-8 text and ensure all glyphs are rasterized in the shared R8 atlas.

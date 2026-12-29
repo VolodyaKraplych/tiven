@@ -26,6 +26,7 @@ typedef struct {
   int len;
   int font_id;
   int px_size;
+  ShapedGlyph glyph_buf[FONT_MAX_SHAPED_GLYPHS];
   ShapedRun run;
   int used;
 } WinRunEntry;
@@ -305,6 +306,8 @@ const uint8_t *font_atlas_pixels(int *out_w, int *out_h) {
 uint32_t font_atlas_version(void) { return g_wfe.atlas_ver; }
 uint32_t font_atlas_reset_gen(void) { return 0; }
 void font_begin_frame(void) {}
+void font_shape_batch_begin(void) {}
+void font_shape_batch_end(void) {}
 
 void font_atlas_dirty_rows(int *out_y0, int *out_y1) {
   if (out_y0)
@@ -336,6 +339,9 @@ const ShapedRun *font_shape_text(const uint8_t *utf8, int len, int font_id, int 
   r->width = 0.0f;
   r->height = fe->height;
   r->ascent = fe->ascent;
+  r->hash = h;
+  r->monotonic = 1;
+  r->glyphs = e->glyph_buf;
 
   int i = 0;
   while (i < len && r->count < FONT_MAX_SHAPED_GLYPHS) {
@@ -343,7 +349,7 @@ const ShapedRun *font_shape_text(const uint8_t *utf8, int len, int font_id, int 
     if (cp == '\n' || cp == '\r')
       continue;
     CachedGlyph g = rasterize_glyph(cp, font_id, px_size, fe);
-    ShapedGlyph *sg = &r->glyphs[r->count++];
+    ShapedGlyph *sg = &e->glyph_buf[r->count++];
     sg->glyph_id = cp;
     sg->x_off = 0;
     sg->y_off = 0;
@@ -357,6 +363,10 @@ const ShapedRun *font_shape_text(const uint8_t *utf8, int len, int font_id, int 
   e->px_size = px_size;
   e->used = 1;
   return r;
+}
+
+const ShapedRun *font_shape_text_locked(const uint8_t *utf8, int len, int font_id, int px_size) {
+  return font_shape_text(utf8, len, font_id, px_size);
 }
 
 const ShapedRun *font_shape_text_sdf(const uint8_t *utf8, int len, int font_id) {

@@ -26,9 +26,13 @@ type codeToken struct {
 }
 
 type codeLine struct {
-	Runes  []rune
-	Str    string
-	Tokens []codeToken
+	Runes       []rune
+	Str         string
+	Tokens      []codeToken
+	TokWidths   []float32
+	HasTab      bool
+	WidthScale  float32
+	WidthFontSz int
 }
 
 type codeSnapshot struct {
@@ -103,8 +107,13 @@ type CodeEditor struct {
 	undoStack []codeSnapshot
 	redoStack []codeSnapshot
 
-	blinkEpoch time.Time
-	sb         core.StrBuf
+	blinkEpoch   time.Time
+	sb           core.StrBuf
+	cachedCharW  float32
+	cachedScale  float32
+	cachedFontSz int
+	cachedNumW   [128]float32
+	cachedNumSc  float32
 }
 
 // NewCodeEditor creates a syntax-highlighted CodeEditor for "go", "c", "js", or "sql".
@@ -136,7 +145,57 @@ func (ce *CodeEditor) ensureScroll() *ScrollView {
 	if ce.TabSize <= 0 {
 		ce.TabSize = 4
 	}
+	if len(ce.lines) == 0 {
+		ce.lines = append(ce.lines, codeLine{})
+	}
 	return ce.Scroll
+}
+
+func (ce *CodeEditor) charWidth(scale float32) float32 {
+	if ce.cachedCharW >= 4 && ce.cachedScale == scale && ce.cachedFontSz == ce.FontSize {
+		return ce.cachedCharW
+	}
+	w, _ := render.MeasureText("M", core.FontMono, ce.FontSize, scale)
+	if w < 4 {
+		w = 7.8
+	}
+	ce.cachedCharW = w
+	ce.cachedScale = scale
+	ce.cachedFontSz = ce.FontSize
+	return w
+}
+
+func (ce *CodeEditor) lineNumWidth(lineNum int, s string, scale float32) float32 {
+	if ce.cachedNumSc != scale {
+		clear(ce.cachedNumW[:])
+		ce.cachedNumSc = scale
+	}
+	if lineNum >= 0 && lineNum < len(ce.cachedNumW) && ce.cachedNumW[lineNum] > 0 {
+		return ce.cachedNumW[lineNum]
+	}
+	nw, _ := render.MeasureText(s, core.FontMono, 11, scale)
+	if lineNum >= 0 && lineNum < len(ce.cachedNumW) {
+		ce.cachedNumW[lineNum] = nw
+	}
+	return nw
+}
+
+func (ce *CodeEditor) ensureLineTokWidths(ln *codeLine, scale float32) {
+	if ln.WidthScale == scale && ln.WidthFontSz == ce.FontSize && len(ln.TokWidths) == len(ln.Tokens) {
+		return
+	}
+	if cap(ln.TokWidths) < len(ln.Tokens) {
+		ln.TokWidths = make([]float32, len(ln.Tokens))
+	} else {
+		ln.TokWidths = ln.TokWidths[:len(ln.Tokens)]
+	}
+	for i := range ln.Tokens {
+		tw, _ := render.MeasureText(ln.Tokens[i].Text, core.FontMono, ce.FontSize, scale)
+		ln.TokWidths[i] = tw
+	}
+	ln.HasTab = strings.IndexByte(ln.Str, '\t') >= 0
+	ln.WidthScale = scale
+	ln.WidthFontSz = ce.FontSize
 }
 
 // LineCount returns the number of lines in the editor buffer.
@@ -272,7 +331,7 @@ func (ce *CodeEditor) loadText(source string) {
 	ce.lines = ce.lines[:0]
 	for ln := range strings.SplitSeq(source, "\n") {
 		ln = strings.TrimSuffix(ln, "\r")
-		cl := codeLine{Runes: []rune(ln), Str: ln}
+		cl := codeLine{Runes: []rune(ln), Str: ln, HasTab: strings.IndexByte(ln, '\t') >= 0}
 		cl.Tokens = ceTokenizeLine(ce.Lang, ln)
 		ce.lines = append(ce.lines, cl)
 	}
@@ -348,6 +407,9 @@ func (ce *CodeEditor) CanUndo() bool { return len(ce.undoStack) > 0 }
 func (ce *CodeEditor) CanRedo() bool { return len(ce.redoStack) > 0 }
 
 func (ce *CodeEditor) clampCursor() {
+	if len(ce.lines) == 0 {
+		ce.lines = append(ce.lines, codeLine{})
+	}
 	if ce.CursorLine < 0 {
 		ce.CursorLine = 0
 	}
@@ -466,9 +528,10 @@ func (ce *CodeEditor) insertText(s string) {
 
 // Copy copies the active selection (or current line if none) to the OS clipboard.
 func (ce *CodeEditor) Copy(in *core.InputSnapshot) bool {
-	if in == nil || in.ClipboardSet == nil {
+	if ce == nil || in == nil || in.ClipboardSet == nil {
 		return false
 	}
+	ce.clampCursor()
 	sel := ce.SelectedText()
 	if sel == "" {
 		sel = ce.lines[ce.CursorLine].Str
@@ -509,8 +572,11 @@ func (ce *CodeEditor) retokenize(idx int) {
 	if idx < 0 || idx >= len(ce.lines) {
 		return
 	}
-	ce.lines[idx].Str = string(ce.lines[idx].Runes)
-	ce.lines[idx].Tokens = ceTokenizeLine(ce.Lang, ce.lines[idx].Str)
+	ln := &ce.lines[idx]
+	ln.Str = string(ln.Runes)
+	ln.Tokens = ceTokenizeLine(ce.Lang, ln.Str)
+	ln.HasTab = strings.IndexByte(ln.Str, '\t') >= 0
+	ln.WidthScale = 0
 }
 
 func (ce *CodeEditor) hitTest(r core.Rect, mx, my, scale float32) (int, int) {
@@ -520,10 +586,7 @@ func (ce *CodeEditor) hitTest(r core.Rect, mx, my, scale float32) (int, int) {
 	if ln >= len(ce.lines) {
 		ln = len(ce.lines) - 1
 	}
-	charW, _ := render.MeasureText("M", core.FontMono, ce.FontSize, scale)
-	if charW < 4 {
-		charW = 7.8
-	}
+	charW := ce.charWidth(scale)
 	relX := mx - (r.X + 2 + gutterW + 10)
 	col := ce.runeColFromVisual(ce.lines[ln].Runes, relX, charW)
 	return ln, col
@@ -536,31 +599,35 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 		return false, false
 	}
 	ce.ensureScroll()
+	ce.clampCursor()
 	changed := false
 	redraw := false
 
 	ce.Scroll.ContentHeight = float32(len(ce.lines))*ce.LineH + 24
-	if ce.Scroll.Update(r, in, scale) {
+	if ce.Scroll.Update(r, in, 1.0) {
 		redraw = true
 	}
 
 	mx, my := float32(in.MouseX), float32(in.MouseY)
+	contentR := ce.Scroll.ClipRect(r)
 	if in.JustPressed() {
 		if r.Contains(mx, my) {
 			ce.Focused = true
 			ce.blinkEpoch = time.Now()
-			ln, col := ce.hitTest(r, mx, my, scale)
-			if (in.Mods & core.ModShift) != 0 {
-				if !ce.HasSel {
-					ce.AnchorLine, ce.AnchorCol = ce.CursorLine, ce.CursorCol
-					ce.HasSel = true
+			if contentR.Contains(mx, my) {
+				ln, col := ce.hitTest(r, mx, my, scale)
+				if (in.Mods & core.ModShift) != 0 {
+					if !ce.HasSel {
+						ce.AnchorLine, ce.AnchorCol = ce.CursorLine, ce.CursorCol
+						ce.HasSel = true
+					}
+					ce.CursorLine, ce.CursorCol = ln, col
+				} else {
+					ce.CursorLine, ce.CursorCol = ln, col
+					ce.AnchorLine, ce.AnchorCol = ln, col
+					ce.HasSel = false
+					ce.dragging = true
 				}
-				ce.CursorLine, ce.CursorCol = ln, col
-			} else {
-				ce.CursorLine, ce.CursorCol = ln, col
-				ce.AnchorLine, ce.AnchorCol = ln, col
-				ce.HasSel = false
-				ce.dragging = true
 			}
 			redraw = true
 		} else if ce.Focused {
@@ -843,7 +910,8 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 		ce.deleteSelection()
 		cur = &ce.lines[ce.CursorLine]
 		var indent []rune
-		for _, ch := range cur.Runes {
+		for i := 0; i < ce.CursorCol && i < len(cur.Runes); i++ {
+			ch := cur.Runes[i]
 			if ch == ' ' || ch == '\t' {
 				indent = append(indent, ch)
 			} else {
@@ -869,9 +937,17 @@ func (ce *CodeEditor) Update(r core.Rect, in *core.InputSnapshot, scale float32)
 		ce.pushUndo()
 		ce.deleteSelection()
 		cur = &ce.lines[ce.CursorLine]
-		spaces := []rune{' ', ' ', ' ', ' '}
+		tabN := ce.tabSize()
+		var spBuf [16]rune
+		spaces := spBuf[:min(tabN, len(spBuf))]
+		if tabN > len(spBuf) {
+			spaces = make([]rune, tabN)
+		}
+		for i := range spaces {
+			spaces[i] = ' '
+		}
 		cur.Runes = append(cur.Runes[:ce.CursorCol], append(spaces, cur.Runes[ce.CursorCol:]...)...)
-		ce.CursorCol += 4
+		ce.CursorCol += len(spaces)
 		ce.retokenize(ce.CursorLine)
 		ce.blinkEpoch = time.Now()
 		changed, redraw = true, true
@@ -933,15 +1009,13 @@ func (ce *CodeEditor) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 	firstVis := max(int((ce.Scroll.OffsetY-8)/ce.LineH), 0)
 	lastVis := min(firstVis+int(inner.H/ce.LineH)+3, len(ce.lines))
 
-	charW, _ := render.MeasureText("M", core.FontMono, ce.FontSize, u.Scale)
-	if charW < 4 {
-		charW = 7.8
-	}
+	charW := ce.charWidth(u.Scale)
 
 	sl0, sc0, sl1, sc1 := ce.selOrdered()
 	selCol := core.WithAlpha(accent, 82)
 
 	for i := firstVis; i < lastVis; i++ {
+		ln := &ce.lines[i]
 		ly := startY + float32(i)*ce.LineH
 		if ce.Focused && i == ce.CursorLine {
 			u.Rect(inner.X+gutterW+1, ly-1, inner.W-gutterW-ce.Scroll.ScrollbarW-8, ce.LineH, activeLineBg, activeLineBg, 0, 3, 0)
@@ -950,7 +1024,7 @@ func (ce *CodeEditor) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 		// Selection highlight rect
 		if ce.HasSel && i >= sl0 && i <= sl1 {
 			cStart := 0
-			cEnd := len(ce.lines[i].Runes)
+			cEnd := len(ln.Runes)
 			if i == sl0 {
 				cStart = sc0
 			}
@@ -958,8 +1032,8 @@ func (ce *CodeEditor) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 				cEnd = sc1
 			}
 			if cEnd > cStart || (i < sl1) {
-				vStart := ce.visualCol(ce.lines[i].Runes, cStart)
-				vEnd := ce.visualCol(ce.lines[i].Runes, cEnd)
+				vStart := ce.visualCol(ln.Runes, cStart)
+				vEnd := ce.visualCol(ln.Runes, cEnd)
 				sx := inner.X + gutterW + 10 + float32(vStart)*charW
 				sw := float32(vEnd-vStart) * charW
 				if i < sl1 && sw < charW {
@@ -975,7 +1049,7 @@ func (ce *CodeEditor) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 		if ce.Focused && i == ce.CursorLine {
 			numCol = accent
 		}
-		nw, _ := render.MeasureText(numStr, core.FontMono, 11, u.Scale)
+		nw := ce.lineNumWidth(i+1, numStr, u.Scale)
 		u.Text(inner.X+gutterW-nw-8, ly+3, core.FontMono, 11, numCol, numStr)
 
 		// Gutter diagnostic indicator (highest severity on this line)
@@ -996,21 +1070,20 @@ func (ce *CodeEditor) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 			}
 		}
 
-		// Syntax-highlighted tokens with tab-stop expansion
+		// Syntax-highlighted tokens with cached widths and tab-stop expansion
 		tx := inner.X + gutterW + 10
-		hasTab := strings.IndexByte(ce.lines[i].Str, '\t') >= 0
-		if !hasTab {
-			for _, tok := range ce.lines[i].Tokens {
-				col := tokenColor(tok.Kind, th)
-				s := tok.Text
-				u.Text(tx, ly+2, core.FontMono, ce.FontSize, col, s)
-				tw, _ := render.MeasureText(s, core.FontMono, ce.FontSize, u.Scale)
-				tx += tw
+		ce.ensureLineTokWidths(ln, u.Scale)
+		if !ln.HasTab {
+			for ti := range ln.Tokens {
+				tok := &ln.Tokens[ti]
+				u.Text(tx, ly+2, core.FontMono, ce.FontSize, tokenColor(tok.Kind, th), tok.Text)
+				tx += ln.TokWidths[ti]
 			}
 		} else {
 			vcol := 0
 			tabSz := ce.tabSize()
-			for _, tok := range ce.lines[i].Tokens {
+			for ti := range ln.Tokens {
+				tok := &ln.Tokens[ti]
 				col := tokenColor(tok.Kind, th)
 				s := tok.Text
 				segStart := 0

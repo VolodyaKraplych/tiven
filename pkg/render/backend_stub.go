@@ -56,6 +56,13 @@ func (b *Backend) PopupPoll(out *core.InputSnapshot)           {}
 func (b *Backend) PopupRender(u *UIBuilder)                    {}
 func (b *Backend) SetIMEActive(active bool, caret core.Rect)   {}
 
+func LineHeight(fontID core.FontID, pxSize int, scale float32) float32 {
+	if pxSize <= 0 {
+		return 14
+	}
+	return float32(pxSize)
+}
+
 func MeasureText(s string, fontID core.FontID, pxSize int, scale float32) (float32, float32) {
 	if len(s) == 0 {
 		return 0, float32(pxSize)

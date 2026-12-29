@@ -192,7 +192,7 @@ func (rg *RadioGroup) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Re
 	}
 	rg.ensureDotAnim()
 	th = core.ResolveTheme(th)
-	_, textH := render.MeasureText("AgЇ", core.FontSans, 13, u.Scale)
+	textH := render.LineHeight(core.FontSans, 13, u.Scale)
 	const circleSz = float32(18)
 
 	for i := range rg.Options {
@@ -466,9 +466,12 @@ func (sp *Stepper) Update(r core.Rect, in *core.InputSnapshot) (changed bool, re
 }
 
 func (sp *Stepper) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect, accent uint32) {
+	if sp == nil || u == nil {
+		return
+	}
 	sp.clamp()
 	th = core.ResolveTheme(th)
-	_, textH := render.MeasureText("AgЇ", core.FontSans, 13, u.Scale)
+	textH := render.LineHeight(core.FontSans, 13, u.Scale)
 	lblCol := th.TextSecondary
 	if sp.Disabled {
 		lblCol = th.TextMuted
@@ -563,6 +566,9 @@ func (pb *ProgressBar) StepAnim(dt float32) bool {
 }
 
 func (pb *ProgressBar) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect, accent uint32) {
+	if pb == nil || u == nil {
+		return
+	}
 	th = core.ResolveTheme(th)
 	u.Text(r.X, r.Y, core.FontSans, 12, th.TextSecondary, pb.Label)
 	if !pb.Indeterminate {
@@ -678,7 +684,7 @@ func (tl *TagChipList) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.R
 		return
 	}
 	th = core.ResolveTheme(th)
-	_, textH := render.MeasureText("AgЇ", core.FontSans, 12, u.Scale)
+	textH := render.LineHeight(core.FontSans, 12, u.Scale)
 	tl.iterChips(r, u.Scale, func(i int, cr, xr core.Rect) bool {
 		it := tl.Items[i]
 		bdr := it.Color

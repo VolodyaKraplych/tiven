@@ -30,7 +30,7 @@ func isBrightColor(c uint32) bool {
 
 func PrimaryButtonStyle(accent uint32) ButtonStyle {
 	dark := core.ResolveTheme(nil)
-	light := core.DefaultLightTheme()
+	light := core.ResolveLightTheme()
 	if accent == 0 {
 		accent = dark.AccentFill
 	}
@@ -79,7 +79,10 @@ func darkenColor(c uint32, factor float32) uint32  { return scaleColor(c, factor
 func lightenColor(c uint32, factor float32) uint32 { return scaleColor(c, factor) }
 
 func DrawButton(u *render.UIBuilder, r core.Rect, label string, st ButtonStyle, in *core.InputSnapshot) (hovered bool) {
-	hovered = !st.Disabled && r.Contains(float32(in.MouseX), float32(in.MouseY))
+	if u == nil {
+		return false
+	}
+	hovered = in != nil && !st.Disabled && r.Contains(float32(in.MouseX), float32(in.MouseY))
 	c1, c2, bc := st.Bg1, st.Bg2, st.Border
 	fg := st.TextColor
 	icCol := st.IconColor

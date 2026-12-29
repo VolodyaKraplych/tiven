@@ -86,19 +86,19 @@ type truncCacheEntry struct {
 }
 
 var (
-	truncCache    [256]truncCacheEntry
+	truncCache    [1024]truncCacheEntry
 	truncHashSeed = maphash.MakeSeed()
 )
 
 func truncateTextMeasured(s string, fontID core.FontID, pxSize int, maxW float32, scale float32) (string, float32, float32) {
 	w, h := render.MeasureText(s, fontID, pxSize, scale)
-	if w <= maxW || maxW < 24 {
+	if w <= maxW || maxW <= 0 {
 		return s, w, h
 	}
 	maxWi := int(maxW)
 	scaleI := int(scale * 100)
 	hval := maphash.String(truncHashSeed, s)
-	slot := (hval ^ uint64(int(fontID)*31+pxSize*17+maxWi*7+scaleI*13)) & 255
+	slot := (hval ^ uint64(int(fontID)*31+pxSize*17+maxWi*7+scaleI*13)) & 1023
 	ce := &truncCache[slot]
 	if ce.src == s && ce.fontID == fontID && ce.pxSize == pxSize && ce.maxWi == maxWi && ce.scaleI == scaleI {
 		return ce.result, ce.resW, ce.resH

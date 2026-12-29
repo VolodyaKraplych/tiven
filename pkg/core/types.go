@@ -162,7 +162,7 @@ func (fm *FocusManager) BeginFrame(in *InputSnapshot, blocked bool) (redraw bool
 			redraw = true
 		}
 	}
-	if !blocked && in.KeyPressed == KeyTab && len(fm.prevEntries) > 0 {
+	if !blocked && in.KeyPressed == KeyTab && (in.Mods&(ModCtrl|ModAlt|ModSuper)) == 0 && len(fm.prevEntries) > 0 {
 		fm.KeyNavActive = true
 		shift := in.Mods.Has(ModShift)
 		idx := -1
@@ -193,7 +193,7 @@ func (fm *FocusManager) EndFrame() {
 	if fm == nil {
 		return
 	}
-	fm.prevEntries = append(fm.prevEntries[:0], fm.currEntries...)
+	fm.prevEntries, fm.currEntries = fm.currEntries, fm.prevEntries[:0]
 }
 
 func (fm *FocusManager) Register(id string) {

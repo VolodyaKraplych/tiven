@@ -192,11 +192,20 @@ func (ti *TextInput) runeX(idx int, scale float32) float32 {
 	if idx <= 0 {
 		return 0
 	}
-	dr := ti.displayRunes()
-	if idx > len(dr) {
-		idx = len(dr)
+	if idx > len(ti.Runes) {
+		idx = len(ti.Runes)
 	}
-	w, _ := render.MeasureText(string(dr[:idx]), ti.FontID, ti.FontSize, scale)
+	disp := ti.displayString()
+	var byteEnd int
+	if ti.Password && !ti.ShowPassword {
+		byteEnd = min(idx*len("•"), len(disp))
+	} else {
+		for rCount := 0; rCount < idx && byteEnd < len(disp); rCount++ {
+			_, sz := utf8.DecodeRuneInString(disp[byteEnd:])
+			byteEnd += sz
+		}
+	}
+	w, _ := render.MeasureText(disp[:byteEnd], ti.FontID, ti.FontSize, scale)
 	return w
 }
 
@@ -450,7 +459,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 			redraw = true
 		}
 	case 'C', 'c':
-		if shortcut && in.ClipboardSet != nil {
+		if shortcut && !ti.Password && in.ClipboardSet != nil {
 			if ti.hasSelection() {
 				a, b := ti.selRange()
 				in.ClipboardSet(string(ti.Runes[a:b]))
@@ -459,7 +468,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 			}
 		}
 	case 'X', 'x':
-		if shortcut && in.ClipboardSet != nil {
+		if shortcut && !ti.Password && in.ClipboardSet != nil {
 			if ti.hasSelection() {
 				a, b := ti.selRange()
 				in.ClipboardSet(string(ti.Runes[a:b]))
@@ -519,7 +528,14 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 
 	if redraw {
 		ti.blinkEpoch = now
-		innerW := r.W - 24
+		padR := float32(12)
+		if ti.Password {
+			padR = 36
+		}
+		innerW := r.W - padL - padR
+		if innerW < 10 {
+			innerW = 10
+		}
 		cx := ti.runeX(ti.Cursor, scale)
 		if cx-ti.ScrollX > innerW-4 {
 			ti.ScrollX = cx - innerW + 8
@@ -578,7 +594,7 @@ func (ti *TextInput) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Re
 	u.PushClip(clipX, r.Y+2, clipW, r.H-4)
 
 	textX := r.X + padL - ti.ScrollX
-	_, th := render.MeasureText("AgЇ", ti.FontID, ti.FontSize, u.Scale)
+	th := render.LineHeight(ti.FontID, ti.FontSize, u.Scale)
 	textY := r.Y + (r.H-th)*0.5
 
 	if len(ti.Runes) == 0 {

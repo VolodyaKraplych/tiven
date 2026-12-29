@@ -124,3 +124,34 @@ func TestWindowBarFixedSizeDisablesResizeEdgeAndDoubleClickMax(t *testing.T) {
 		t.Fatalf("fixed titlebar double-click got %v, want [WinMove WinMove]", actionsFix)
 	}
 }
+
+func TestDetectResizeEdgeAndWindowBarBounds(t *testing.T) {
+	const w, h = float32(640), float32(480)
+	oob := [][2]float32{
+		{-5, -5},
+		{-1, 20},
+		{20, -1},
+		{w + 5, 20},
+		{20, h + 5},
+		{w + 10, h + 10},
+	}
+	for _, p := range oob {
+		e, c := DetectResizeEdge(p[0], p[1], w, h, true, false)
+		if e != core.EdgeNone || c != core.CursorDefault {
+			t.Fatalf("DetectResizeEdge(%.0f,%.0f) out-of-bounds got %v/%v, want EdgeNone/CursorDefault", p[0], p[1], e, c)
+		}
+	}
+
+	wb := &WindowBar{Title: "Bounds"}
+	in := &core.InputSnapshot{IsCSD: true, MouseX: -10, MouseY: 10, Clicked: true}
+	if consumed, _ := wb.Update(w, in); consumed {
+		t.Fatal("WindowBar.Update must not consume clicks with negative MouseX")
+	}
+	in.MouseX = int(w) + 10
+	if consumed, _ := wb.Update(w, in); consumed {
+		t.Fatal("WindowBar.Update must not consume clicks past window width")
+	}
+	if consumed, _ := wb.Update(w, nil); consumed {
+		t.Fatal("WindowBar.Update must return false for nil InputSnapshot")
+	}
+}

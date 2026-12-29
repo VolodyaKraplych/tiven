@@ -613,13 +613,23 @@ func (c *Context) CodeEditor(id string, r Rect, ce *CodeEditor) bool {
 	if c.Inspector != nil {
 		c.Inspector.Add(id, r, 1)
 	}
+	justFocused := false
 	if c.Focus != nil {
 		c.Focus.RegisterWithRole(id, "code-editor", id)
 		if c.Focus.IsFocused(id) && c.Input.KeyPressed == KeyEnter && !ce.Focused {
 			ce.Focused = true
+			justFocused = true
 		}
 	}
-	changed, redraw := ce.Update(r, c.Input, c.Scale)
+	var changed, redraw bool
+	if justFocused {
+		savedKey := c.Input.KeyPressed
+		c.Input.KeyPressed = KeyNone
+		changed, redraw = ce.Update(r, c.Input, c.Scale)
+		c.Input.KeyPressed = savedKey
+	} else {
+		changed, redraw = ce.Update(r, c.Input, c.Scale)
+	}
 	if redraw {
 		c.RequestFrame()
 	}

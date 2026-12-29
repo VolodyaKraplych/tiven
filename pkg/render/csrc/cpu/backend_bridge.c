@@ -49,6 +49,7 @@ typedef struct CocoaBackend CocoaBackend;
 CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int threads,
                                  int resizable, char *err, int err_len);
 void cocoa_backend_poll(CocoaBackend *c, UIInputState *out);
+void cocoa_backend_wait(CocoaBackend *c, int timeout_ms);
 void cocoa_backend_render(CocoaBackend *c, const DrawCmd *cmds, int cmd_count,
                           const uint8_t *text_buf, int text_len, UIFrameStats *out_stats);
 void cocoa_backend_close(CocoaBackend *c);
@@ -102,6 +103,7 @@ typedef struct X11Backend X11Backend;
 X11Backend *x11_backend_open(int width, int height, const char *title, int threads, int resizable,
                              char *err, int err_len);
 void x11_backend_poll(X11Backend *x, UIInputState *out);
+void x11_backend_wait(X11Backend *x, int timeout_ms);
 void x11_backend_render(X11Backend *x, const DrawCmd *cmds, int cmd_count, const uint8_t *text_buf,
                         int text_len, UIFrameStats *out_stats);
 void x11_backend_close(X11Backend *x);
@@ -561,6 +563,9 @@ void ui_wait_events(UIBackend *b, int timeout_ms) {
   if (b->kind == BK_WAYLAND_SHM || b->kind == BK_WAYLAND_EGL || b->kind == BK_WAYLAND_VK) {
     wayland_backend_wait(b->impl.wl, timeout_ms);
     return;
+  } else if (b->kind == BK_X11_SHM) {
+    x11_backend_wait(b->impl.x11, timeout_ms);
+    return;
   } else if (b->kind == BK_DRM) {
     drm_backend_wait(b->impl.drm, timeout_ms);
     return;
@@ -573,6 +578,13 @@ void ui_wait_events(UIBackend *b, int timeout_ms) {
   }
   if (timeout_ms > 0)
     Sleep((DWORD)timeout_ms);
+#elif defined(__APPLE__)
+  if (b->kind == BK_COCOA) {
+    cocoa_backend_wait(b->impl.cocoa, timeout_ms);
+    return;
+  }
+  if (timeout_ms > 0)
+    usleep((useconds_t)timeout_ms * 1000u);
 #else
   if (timeout_ms > 0)
     usleep((useconds_t)timeout_ms * 1000u);

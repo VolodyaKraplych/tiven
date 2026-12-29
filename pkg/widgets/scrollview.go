@@ -14,7 +14,6 @@ type ScrollView struct {
 	TargetY        float32
 	SmoothEnabled  bool
 	ContentHeight  float32
-	lastRenderedY  float32
 	dragBar        bool
 	scrolling      bool
 	dragStartMouse float32
@@ -201,7 +200,6 @@ func (sv *ScrollView) Update(view core.Rect, in *core.InputSnapshot, speedMul fl
 func (sv *ScrollView) Begin(u *render.UIBuilder, view core.Rect, allowBlit bool) {
 	_ = allowBlit
 	sv.Clamp(view.H)
-	sv.lastRenderedY = float32(math.Round(float64(sv.OffsetY)))
 	clip := sv.ClipRect(view)
 	u.PushClip(clip.X, clip.Y, clip.W, clip.H)
 }
@@ -216,11 +214,17 @@ func (sv *ScrollView) End(u *render.UIBuilder, th *core.ThemePalette, view core.
 	trackX := view.X + view.W - sv.ScrollbarW - 4
 	trackY := view.Y + 6
 	trackH := view.H - 12
+	if trackH <= 0 {
+		return
+	}
 	u.Rect(trackX, trackY, sv.ScrollbarW, trackH, th.TrackBg, 0, 0, sv.ScrollbarW*0.5, 0)
 
 	thumbH := trackH * (view.H / sv.ContentHeight)
 	if thumbH < 28 {
 		thumbH = 28
+	}
+	if thumbH > trackH {
+		thumbH = trackH
 	}
 	ratio := sv.OffsetY / maxO
 	thumbY := trackY + ratio*(trackH-thumbH)

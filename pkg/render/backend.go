@@ -29,6 +29,7 @@ import (
 	"hash/maphash"
 	"math"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/VolodyaKraplych/tiven/internal/unsafeutil"
@@ -41,6 +42,7 @@ type Backend struct {
 	Name          string
 	Detail        string
 	rawIn         *C.UIInputState
+	rawPopupIn    *C.UIInputState
 	rawStats      *C.UIFrameStats
 	clipBuf       [8192]byte
 	dndBuf        [8192]byte
@@ -54,16 +56,52 @@ type Backend struct {
 	winResFn  func(core.ResizeEdge)
 }
 
-var fontInitOnce sync.Once
+var (
+	fontMu     sync.Mutex
+	fontInited atomic.Bool
+)
 
 func ensureFontInit() {
-	fontInitOnce.Do(func() {
+	if fontInited.Load() {
+		return
+	}
+	fontMu.Lock()
+	if !fontInited.Load() {
 		C.ui_font_init()
-	})
+		fontInited.Store(true)
+	}
+	fontMu.Unlock()
 }
 
-func FontInit()        { ensureFontInit() }
-func FontShutdown()    { C.ui_font_shutdown() }
+func FontInit() { ensureFontInit() }
+func FontShutdown() {
+	fontMu.Lock()
+	C.ui_font_shutdown()
+	fontInited.Store(false)
+	measureWriteMu.Lock()
+	for i := range measureCache {
+		for w := range 2 {
+			sl := &measureCache[i].ways[w]
+			cur := sl.seq.Load()
+			if cur == 0 {
+				continue
+			}
+			sl.seq.Store(cur + 1)
+			sl.hash.Store(0)
+			sl.meta.Store(0)
+			sl.wh.Store(0)
+			sl.seq.Store(cur + 2)
+		}
+		measureVictim[i] = 0
+	}
+	measureWriteMu.Unlock()
+	for f := range lineHeightCache {
+		for p := range lineHeightCache[f] {
+			lineHeightCache[f][p].Store(0)
+		}
+	}
+	fontMu.Unlock()
+}
 func FontInfo() string { ensureFontInit(); return C.GoString(C.ui_font_info()) }
 func TextureShutdown() { C.ui_texture_shutdown() }
 
@@ -119,22 +157,18 @@ func Open(opts OpenOptions) (*Backend, error) {
 	if ptr == nil {
 		return nil, fmt.Errorf("render.Open(%s): %s", name, C.GoString(&errBuf[0]))
 	}
-	if !opts.Resizable {
-		C.ui_set_min_size(ptr, C.int(opts.Width), C.int(opts.Height))
-		C.ui_set_max_size(ptr, C.int(opts.Width), C.int(opts.Height))
-	} else {
-		if opts.MinWidth > 0 || opts.MinHeight > 0 {
-			C.ui_set_min_size(ptr, C.int(opts.MinWidth), C.int(opts.MinHeight))
-		}
-		if opts.MaxWidth > 0 || opts.MaxHeight > 0 {
-			C.ui_set_max_size(ptr, C.int(opts.MaxWidth), C.int(opts.MaxHeight))
-		}
+	if opts.MinWidth > 0 || opts.MinHeight > 0 {
+		C.ui_set_min_size(ptr, C.int(opts.MinWidth), C.int(opts.MinHeight))
+	}
+	if opts.MaxWidth > 0 || opts.MaxHeight > 0 {
+		C.ui_set_max_size(ptr, C.int(opts.MaxWidth), C.int(opts.MaxHeight))
 	}
 	b := &Backend{
 		ptr:           ptr,
 		Name:          name,
 		Detail:        C.GoString(C.ui_backend_detail(ptr)),
 		rawIn:         (*C.UIInputState)(C.calloc(1, C.sizeof_UIInputState)),
+		rawPopupIn:    (*C.UIInputState)(C.calloc(1, C.sizeof_UIInputState)),
 		rawStats:      (*C.UIFrameStats)(C.calloc(1, C.sizeof_UIFrameStats)),
 		scaleOverride: opts.ScaleOverride,
 	}
@@ -153,6 +187,10 @@ func (b *Backend) Close() {
 	if b != nil && b.rawIn != nil {
 		C.free(unsafe.Pointer(b.rawIn))
 		b.rawIn = nil
+	}
+	if b != nil && b.rawPopupIn != nil {
+		C.free(unsafe.Pointer(b.rawPopupIn))
+		b.rawPopupIn = nil
 	}
 	if b != nil && b.rawStats != nil {
 		C.free(unsafe.Pointer(b.rawStats))
@@ -378,19 +416,74 @@ func (b *Backend) Render(u *UIBuilder) FrameStats {
 	}
 }
 
-// 2048-entry direct-mapped text measurement cache to avoid cgo calls on hits.
-type measureEntry struct {
-	hash   uint64
-	length int
-	fontID core.FontID
-	physPx int
-	w, h   float32
+// 2-way set-associative atomic-seqlock text measurement cache (0 heap allocs on miss/collision).
+type measureSlot struct {
+	seq  atomic.Uint64
+	hash atomic.Uint64
+	meta atomic.Uint64 // (1<<63) | (uint64(length)<<16) | (uint64(physPx)<<8) | uint64(fontID&0xFF)
+	wh   atomic.Uint64 // (uint64(math.Float32bits(h))<<32) | uint64(math.Float32bits(w))
+}
+
+type measureSet struct {
+	ways [2]measureSlot
 }
 
 var (
-	measureCache    [2048]measureEntry
+	measureCache    [2048]measureSet // 4096 entries; 64 B per set (1 cache line)
+	measureWriteMu  sync.Mutex
+	measureVictim   [2048]uint8 // guarded by measureWriteMu
+	lineHeightCache [3][97]atomic.Uint32
 	measureHashSeed = maphash.MakeSeed()
 )
+
+func lookupMeasure(set *measureSet, hval, meta uint64) (float32, float32, bool) {
+	for i := range 2 {
+		sl := &set.ways[i]
+		s1 := sl.seq.Load()
+		if s1 == 0 || s1&1 != 0 {
+			continue
+		}
+		if sl.hash.Load() == hval && sl.meta.Load() == meta {
+			wh := sl.wh.Load()
+			if sl.seq.Load() == s1 {
+				return math.Float32frombits(uint32(wh)), math.Float32frombits(uint32(wh >> 32)), true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func storeMeasure(setIdx, hval, meta, packed uint64) {
+	measureWriteMu.Lock()
+	set := &measureCache[setIdx]
+	way := -1
+	for i := range 2 {
+		if set.ways[i].hash.Load() == hval && set.ways[i].meta.Load() == meta {
+			way = i
+			break
+		}
+	}
+	if way < 0 {
+		for i := range 2 {
+			if set.ways[i].meta.Load() == 0 {
+				way = i
+				break
+			}
+		}
+	}
+	if way < 0 {
+		way = int(measureVictim[setIdx] & 1)
+		measureVictim[setIdx] ^= 1
+	}
+	sl := &set.ways[way]
+	cur := sl.seq.Load()
+	sl.seq.Store(cur + 1)
+	sl.hash.Store(hval)
+	sl.meta.Store(meta)
+	sl.wh.Store(packed)
+	sl.seq.Store(cur + 2)
+	measureWriteMu.Unlock()
+}
 
 func scaledPx(pxSize int, scale float32, maxPx int) int {
 	var physPx int
@@ -401,7 +494,7 @@ func scaledPx(pxSize int, scale float32, maxPx int) int {
 		if v > 0 {
 			physPx = int(v + 0.5)
 		} else {
-			physPx = int(math.Round(float64(v)))
+			physPx = int(v - 0.5)
 		}
 	}
 	if physPx < 8 {
@@ -413,7 +506,34 @@ func scaledPx(pxSize int, scale float32, maxPx int) int {
 	return physPx
 }
 
-// MeasureText returns logical DIP width and height with ZERO heap allocations.
+// LineHeight returns the cached logical DIP line height for "AgЇ" with zero heap allocations.
+func LineHeight(fontID core.FontID, pxSize int, scale float32) float32 {
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	f := int(fontID)
+	if f < 0 || f > 2 {
+		f = 0
+	}
+	physPx := scaledPx(pxSize, scale, 96)
+	bits := lineHeightCache[f][physPx].Load()
+	if bits != 0 {
+		h := math.Float32frombits(bits)
+		if scale == 1.0 {
+			return h
+		}
+		return h / scale
+	}
+	ensureFontInit()
+	_, h := MeasureText("AgЇ", core.FontID(f), physPx, 1.0)
+	lineHeightCache[f][physPx].Store(math.Float32bits(h))
+	if scale == 1.0 {
+		return h
+	}
+	return h / scale
+}
+
+// MeasureText returns logical DIP width and height with ZERO heap allocations on cache hits.
 func MeasureText(s string, fontID core.FontID, pxSize int, scale float32) (float32, float32) {
 	ensureFontInit()
 	if scale <= 0.1 {
@@ -425,30 +545,25 @@ func MeasureText(s string, fontID core.FontID, pxSize int, scale float32) (float
 	}
 	physPx := scaledPx(pxSize, scale, 96)
 	hval := maphash.String(measureHashSeed, s)
-	slot := (hval ^ uint64(int(fontID)*31+physPx*131)) & 2047
-	e := &measureCache[slot]
-	if e.hash == hval && e.length == n && e.fontID == fontID && e.physPx == physPx {
+	meta := (uint64(1) << 63) | (uint64(n) << 16) | (uint64(physPx) << 8) | uint64(fontID&0xFF)
+	setIdx := (hval ^ uint64(int(fontID)*31+physPx*131)) & 2047
+	if w, h, ok := lookupMeasure(&measureCache[setIdx], hval, meta); ok {
 		if scale == 1.0 {
-			return e.w, e.h
+			return w, h
 		}
-		return e.w / scale, e.h / scale
+		return w / scale, h / scale
 	}
 	packed := uint64(C.ui_measure_text_packed((*C.char)(unsafe.Pointer(unsafeutil.StringDataPtr(s))), C.int(n), C.int(fontID), C.int(physPx)))
 	w := math.Float32frombits(uint32(packed))
 	h := math.Float32frombits(uint32(packed >> 32))
-	e.hash = hval
-	e.length = n
-	e.fontID = fontID
-	e.physPx = physPx
-	e.w = w
-	e.h = h
+	storeMeasure(setIdx, hval, meta, packed)
 	if scale == 1.0 {
 		return w, h
 	}
 	return w / scale, h / scale
 }
 
-// MeasureTextBytes measures a byte slice with ZERO heap allocations.
+// MeasureTextBytes measures a byte slice with ZERO heap allocations on cache hits.
 func MeasureTextBytes(b []byte, fontID core.FontID, pxSize int, scale float32) (float32, float32) {
 	ensureFontInit()
 	if scale <= 0.1 {
@@ -460,23 +575,18 @@ func MeasureTextBytes(b []byte, fontID core.FontID, pxSize int, scale float32) (
 	}
 	physPx := scaledPx(pxSize, scale, 96)
 	hval := maphash.Bytes(measureHashSeed, b)
-	slot := (hval ^ uint64(int(fontID)*31+physPx*131)) & 2047
-	e := &measureCache[slot]
-	if e.hash == hval && e.length == n && e.fontID == fontID && e.physPx == physPx {
+	meta := (uint64(1) << 63) | (uint64(n) << 16) | (uint64(physPx) << 8) | uint64(fontID&0xFF)
+	setIdx := (hval ^ uint64(int(fontID)*31+physPx*131)) & 2047
+	if w, h, ok := lookupMeasure(&measureCache[setIdx], hval, meta); ok {
 		if scale == 1.0 {
-			return e.w, e.h
+			return w, h
 		}
-		return e.w / scale, e.h / scale
+		return w / scale, h / scale
 	}
 	packed := uint64(C.ui_measure_text_packed((*C.char)(unsafe.Pointer(&b[0])), C.int(n), C.int(fontID), C.int(physPx)))
 	w := math.Float32frombits(uint32(packed))
 	h := math.Float32frombits(uint32(packed >> 32))
-	e.hash = hval
-	e.length = n
-	e.fontID = fontID
-	e.physPx = physPx
-	e.w = w
-	e.h = h
+	storeMeasure(setIdx, hval, meta, packed)
 	if scale == 1.0 {
 		return w, h
 	}
@@ -509,15 +619,23 @@ func (b *Backend) PopupPoll(out *core.InputSnapshot) {
 	if b == nil || b.ptr == nil || out == nil {
 		return
 	}
-	var raw C.UIInputState
-	C.ui_popup_poll(b.ptr, &raw)
+	raw := b.rawPopupIn
+	if raw == nil {
+		return
+	}
+	C.ui_popup_poll(b.ptr, raw)
+	sc := float32(raw.scale)
+	if sc <= 0.1 {
+		sc = 1.0
+	}
 	out.MouseX = int(raw.mouse_x)
 	out.MouseY = int(raw.mouse_y)
 	out.MouseDown = raw.mouse_down != 0
 	out.Clicked = raw.clicked != 0
+	out.RightClicked = raw.right_clicked != 0
 	out.Width = int(raw.width)
 	out.Height = int(raw.height)
-	out.Scale = 1.0
+	out.Scale = sc
 	out.ShouldClose = raw.should_close != 0
 }
 

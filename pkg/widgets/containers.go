@@ -448,6 +448,8 @@ type Accordion struct {
 	hoverIdx int
 	HeaderH  float32
 	Gap      float32
+	hdrBuf   []core.Rect
+	bodyBuf  []core.Rect
 }
 
 func NewAccordion(secs ...*AccordionSection) *Accordion {
@@ -491,8 +493,19 @@ func (ac *Accordion) StepAnim(dt float32) bool {
 }
 
 func (ac *Accordion) SectionRects(r core.Rect) (hdrRects, bodyRects []core.Rect) {
-	hdrRects = make([]core.Rect, len(ac.Sections))
-	bodyRects = make([]core.Rect, len(ac.Sections))
+	n := len(ac.Sections)
+	if cap(ac.hdrBuf) < n {
+		ac.hdrBuf = make([]core.Rect, n)
+	} else {
+		ac.hdrBuf = ac.hdrBuf[:n]
+	}
+	if cap(ac.bodyBuf) < n {
+		ac.bodyBuf = make([]core.Rect, n)
+	} else {
+		ac.bodyBuf = ac.bodyBuf[:n]
+	}
+	hdrRects = ac.hdrBuf
+	bodyRects = ac.bodyBuf
 	y := r.Y
 	for i, s := range ac.Sections {
 		hdrRects[i] = core.Rect{X: r.X, Y: y, W: r.W, H: ac.HeaderH}
@@ -611,15 +624,16 @@ func (tv *TreeView) SelectRelative(delta int, viewH float32) bool {
 		return false
 	}
 	tv.SelectedID = newID
+	sv := tv.ensureScroll()
 	rowTop := float32(next) * tv.RowHeight
 	rowBot := rowTop + tv.RowHeight
 	if viewH > tv.RowHeight {
-		if rowTop < tv.Scroll.TargetY {
-			tv.Scroll.TargetY = rowTop
-		} else if rowBot > tv.Scroll.TargetY+viewH {
-			tv.Scroll.TargetY = rowBot - viewH
+		if rowTop < sv.TargetY {
+			sv.TargetY = rowTop
+		} else if rowBot > sv.TargetY+viewH {
+			sv.TargetY = rowBot - viewH
 		}
-		tv.Scroll.Clamp(viewH)
+		sv.Clamp(viewH)
 	}
 	return true
 }

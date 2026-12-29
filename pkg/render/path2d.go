@@ -283,6 +283,7 @@ type svgIconEntry struct {
 var (
 	svgIconMu        sync.Mutex
 	compiledSVGIcons atomic.Pointer[map[string]svgIconEntry]
+	hasCustomIcons   atomic.Bool
 )
 
 func initSVGIconsLocked() map[string]svgIconEntry {
@@ -346,6 +347,56 @@ func loadSVGIcons() map[string]svgIconEntry {
 
 // DrawSVGIcon draws a pre-compiled vector SVG icon at (x, y).
 func DrawSVGIcon(u *UIBuilder, name string, x, y, size float32, color uint32) {
+	if !hasCustomIcons.Load() {
+		sw := size * 0.085
+		if sw < 1.3 {
+			sw = 1.3
+		}
+		sc := size / 24.0
+		switch name {
+		case "check":
+			s := u.Scale
+			ox, oy := x*s, y*s
+			k := sc * s
+			col := u.applyOpacity(color)
+			bw := sw * s
+			u.cmds = append(u.cmds,
+				DrawCmd{Kind: cmdLine, X: ox + 4.5*k, Y: oy + 12.5*k, W: ox + 9.5*k, H: oy + 17.5*k, Color: col, BorderW: bw},
+				DrawCmd{Kind: cmdLine, X: ox + 9.5*k, Y: oy + 17.5*k, W: ox + 19.5*k, H: oy + 6.5*k, Color: col, BorderW: bw},
+			)
+			return
+		case "minus":
+			s := u.Scale
+			ox, oy := x*s, y*s
+			k := sc * s
+			u.cmds = append(u.cmds, DrawCmd{Kind: cmdLine, X: ox + 5*k, Y: oy + 12*k, W: ox + 19*k, H: oy + 12*k, Color: u.applyOpacity(color), BorderW: sw * s})
+			return
+		case "arrow-up":
+			s := u.Scale
+			ox, oy := x*s, y*s
+			k := sc * s
+			col := u.applyOpacity(color)
+			bw := sw * s
+			u.cmds = append(u.cmds,
+				DrawCmd{Kind: cmdLine, X: ox + 12*k, Y: oy + 19*k, W: ox + 12*k, H: oy + 5*k, Color: col, BorderW: bw},
+				DrawCmd{Kind: cmdLine, X: ox + 6*k, Y: oy + 11*k, W: ox + 12*k, H: oy + 5*k, Color: col, BorderW: bw},
+				DrawCmd{Kind: cmdLine, X: ox + 12*k, Y: oy + 5*k, W: ox + 18*k, H: oy + 11*k, Color: col, BorderW: bw},
+			)
+			return
+		case "arrow-down":
+			s := u.Scale
+			ox, oy := x*s, y*s
+			k := sc * s
+			col := u.applyOpacity(color)
+			bw := sw * s
+			u.cmds = append(u.cmds,
+				DrawCmd{Kind: cmdLine, X: ox + 12*k, Y: oy + 5*k, W: ox + 12*k, H: oy + 19*k, Color: col, BorderW: bw},
+				DrawCmd{Kind: cmdLine, X: ox + 6*k, Y: oy + 13*k, W: ox + 12*k, H: oy + 19*k, Color: col, BorderW: bw},
+				DrawCmd{Kind: cmdLine, X: ox + 12*k, Y: oy + 19*k, W: ox + 18*k, H: oy + 13*k, Color: col, BorderW: bw},
+			)
+			return
+		}
+	}
 	icons := loadSVGIcons()
 	e, ok := icons[name]
 	if !ok {

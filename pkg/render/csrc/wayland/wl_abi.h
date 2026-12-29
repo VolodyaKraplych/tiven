@@ -419,6 +419,7 @@ typedef struct WaylandBackend {
   size_t popup_shm_size;
   CpuRenderer *popup_cpu;
   int popup_w, popup_h;
+  int popup_buf_w, popup_buf_h;
   int popup_open;
   int popup_configured;
   int popup_pointer_inside;
@@ -685,5 +686,7 @@ static inline void ensure_inst_cap(WaylandBackend *w, int needed) {
 
 static void request_frame_callback(WaylandBackend *w);
 static int create_shm_buffers(WaylandBackend *w);
+void wayland_backend_close(WaylandBackend *w);
+void wayland_popup_close(WaylandBackend *w);
 
 #endif /* TIVEN_WL_ABI_H */

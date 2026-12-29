@@ -37,6 +37,9 @@ type LogView struct {
 	FontSize   int
 	userPaused bool
 	lastViewH  float32
+	tagW       float32
+	tagWScale  float32
+	tagWFontSz int
 }
 
 // NewLogView creates a LogView backed by a fixed-size ring buffer.
@@ -72,23 +75,44 @@ func (lv *LogView) entryAtLocked(idx int) LogEntry {
 	return lv.entries[(oldest+idx)%lv.capacity]
 }
 
+func (lv *LogView) ensureInitLocked() *ScrollView {
+	if lv.capacity <= 0 || len(lv.entries) == 0 {
+		lv.capacity = 1024
+		lv.entries = make([]LogEntry, lv.capacity)
+		lv.head = 0
+		lv.count = 0
+		lv.AutoScroll = true
+	}
+	if lv.Scroll == nil {
+		lv.Scroll = NewScrollView()
+	}
+	if lv.RowHeight <= 0 {
+		lv.RowHeight = 20
+	}
+	if lv.FontSize <= 0 {
+		lv.FontSize = 12
+	}
+	return lv.Scroll
+}
+
 // Append writes a log entry into the ring buffer without growing the backing slice.
 func (lv *LogView) Append(level LogLevel, msg string) {
 	if lv == nil {
 		return
 	}
 	lv.mu.Lock()
+	sv := lv.ensureInitLocked()
 	lv.entries[lv.head] = LogEntry{Level: level, Message: msg}
 	lv.head = (lv.head + 1) % lv.capacity
 	if lv.count < lv.capacity {
 		lv.count++
 	}
 	ch := lv.contentHeightLocked()
-	lv.Scroll.ContentHeight = ch
+	sv.ContentHeight = ch
 	if lv.AutoScroll && !lv.userPaused && lv.lastViewH > 0 {
 		maxY := max(ch-lv.lastViewH, 0)
-		lv.Scroll.OffsetY = maxY
-		lv.Scroll.TargetY = maxY
+		sv.OffsetY = maxY
+		sv.TargetY = maxY
 	}
 	lv.mu.Unlock()
 }
@@ -99,13 +123,14 @@ func (lv *LogView) Clear() {
 		return
 	}
 	lv.mu.Lock()
+	sv := lv.ensureInitLocked()
 	clear(lv.entries)
 	lv.head = 0
 	lv.count = 0
 	lv.userPaused = false
-	lv.Scroll.ContentHeight = 8
-	lv.Scroll.OffsetY = 0
-	lv.Scroll.TargetY = 0
+	sv.ContentHeight = 8
+	sv.OffsetY = 0
+	sv.TargetY = 0
 	lv.mu.Unlock()
 }
 
@@ -147,16 +172,7 @@ func (lv *LogView) CopyAll(in *core.InputSnapshot) bool {
 }
 
 func (lv *LogView) ensureScroll() *ScrollView {
-	if lv.Scroll == nil {
-		lv.Scroll = NewScrollView()
-	}
-	if lv.RowHeight <= 0 {
-		lv.RowHeight = 20
-	}
-	if lv.FontSize <= 0 {
-		lv.FontSize = 12
-	}
-	return lv.Scroll
+	return lv.ensureInitLocked()
 }
 
 // Update handles wheel/scrollbar scrolling, auto-scroll pause/resume, and Ctrl+C copy.
@@ -171,17 +187,21 @@ func (lv *LogView) Update(r core.Rect, in *core.InputSnapshot) bool {
 	prevTarget := sv.TargetY
 	scrolled := sv.Update(r, in, 1.0)
 	maxY := lv.maxScrollLocked(r.H)
-	if r.Contains(float32(in.MouseX), float32(in.MouseY)) {
-		if in.ScrollY < 0 || (lv.Scroll.dragBar && lv.Scroll.TargetY < maxY-4) {
+	inside := r.Contains(float32(in.MouseX), float32(in.MouseY))
+	if sv.dragBar && sv.TargetY < maxY-4 {
+		lv.userPaused = true
+	} else if inside {
+		if in.ScrollY < 0 {
 			lv.userPaused = true
-		} else if lv.Scroll.TargetY >= maxY-4 || lv.Scroll.TargetY > prevTarget && lv.Scroll.TargetY >= maxY-4 {
+		} else if sv.TargetY >= maxY-4 || (sv.TargetY > prevTarget && sv.TargetY >= maxY-4) {
 			lv.userPaused = false
 		}
 	}
 	if maxY == 0 {
 		lv.userPaused = false
 	}
-	wantCopy := (in.Mods&core.ModCtrl) != 0 && (in.KeyPressed == 'c' || in.KeyPressed == 'C') && r.Contains(float32(in.MouseX), float32(in.MouseY))
+	shortcut := (in.Mods&(core.ModCtrl|core.ModSuper)) != 0 && (in.Mods&core.ModAlt) == 0
+	wantCopy := shortcut && (in.KeyPressed == 'c' || in.KeyPressed == 'C') && inside
 	lv.mu.Unlock()
 
 	if wantCopy {
@@ -238,14 +258,25 @@ func (lv *LogView) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect,
 	if lv.count > 0 {
 		first := max(int((lv.Scroll.OffsetY-4)/lv.RowHeight), 0)
 		last := min(first+int(inner.H/lv.RowHeight)+3, lv.count)
-		tagW, _ := render.MeasureText("[ERR] ", core.FontMono, lv.FontSize, u.Scale)
+		if lv.tagW <= 0 || lv.tagWScale != u.Scale || lv.tagWFontSz != lv.FontSize {
+			lv.tagW, _ = render.MeasureText("[ERR] ", core.FontMono, lv.FontSize, u.Scale)
+			lv.tagWScale = u.Scale
+			lv.tagWFontSz = lv.FontSize
+		}
+		tagW := lv.tagW
 		rowW := inner.W - lv.Scroll.ScrollbarW - 6
+		capN := lv.capacity
+		ringIdx := (lv.head - lv.count + capN + first) % capN
 		for i := first; i < last; i++ {
 			ry := inner.Y + 4 + float32(i)*lv.RowHeight - lv.Scroll.OffsetY
 			if i%2 == 1 {
 				u.Rect(inner.X+2, ry, rowW, lv.RowHeight, th.SurfaceSub, th.SurfaceSub, 0, 0, 0)
 			}
-			e := lv.entryAtLocked(i)
+			e := lv.entries[ringIdx]
+			ringIdx++
+			if ringIdx >= capN {
+				ringIdx = 0
+			}
 			tag := logLevelTag(e.Level)
 			tagCol := logLevelColor(e.Level, th)
 			msgCol := th.TextSecondary

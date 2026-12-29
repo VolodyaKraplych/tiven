@@ -787,6 +787,10 @@ void wayland_set_min_size(WaylandBackend *w, int min_w, int min_h) {
   if (w->xdg_toplevel) {
     w->wl_proxy_marshal_flags(w->xdg_toplevel, 8 /* set_min_size */, NULL, 1, 0,
                               (int32_t)w->st.min_w, (int32_t)w->st.min_h);
+    if (w->surface) {
+      w->wl_proxy_marshal_flags(w->surface, 6 /* commit */, NULL,
+                                w->wl_proxy_get_version(w->surface), 0);
+    }
     if (w->display && w->wl_display_flush)
       w->wl_display_flush(w->display);
   }
@@ -799,6 +803,10 @@ void wayland_set_max_size(WaylandBackend *w, int max_w, int max_h) {
   if (w->xdg_toplevel) {
     w->wl_proxy_marshal_flags(w->xdg_toplevel, 7 /* set_max_size */, NULL, 1, 0,
                               (int32_t)w->st.max_w, (int32_t)w->st.max_h);
+    if (w->surface) {
+      w->wl_proxy_marshal_flags(w->surface, 6 /* commit */, NULL,
+                                w->wl_proxy_get_version(w->surface), 0);
+    }
     if (w->display && w->wl_display_flush)
       w->wl_display_flush(w->display);
   }
@@ -807,12 +815,21 @@ void wayland_set_max_size(WaylandBackend *w, int max_w, int max_h) {
 void wayland_set_resizable(WaylandBackend *w, int resizable) {
   if (!w)
     return;
+  int was_maximized = w->st.is_maximized;
   wl_state_set_resizable(&w->st, resizable);
   if (w->xdg_toplevel) {
+    if (!w->st.resizable && was_maximized) {
+      w->wl_proxy_marshal_flags(w->xdg_toplevel, 10 /* unset_maximized */, NULL, 1, 0);
+      w->is_maximized = 0;
+    }
     w->wl_proxy_marshal_flags(w->xdg_toplevel, 8 /* set_min_size */, NULL, 1, 0,
                               (int32_t)w->st.min_w, (int32_t)w->st.min_h);
     w->wl_proxy_marshal_flags(w->xdg_toplevel, 7 /* set_max_size */, NULL, 1, 0,
                               (int32_t)w->st.max_w, (int32_t)w->st.max_h);
+    if (w->surface) {
+      w->wl_proxy_marshal_flags(w->surface, 6 /* commit */, NULL,
+                                w->wl_proxy_get_version(w->surface), 0);
+    }
     if (w->display && w->wl_display_flush)
       w->wl_display_flush(w->display);
   }
@@ -835,7 +852,8 @@ void wayland_backend_set_vsync(WaylandBackend *w, int vsync) {
     w->first_frame = 1;
     w->prev_inst_count = 0;
   } else if (w->use_egl && w->egl_dpy && w->p_eglSwapInterval) {
-    w->p_eglSwapInterval(w->egl_dpy, nv ? 1 : 0);
+    /* EGL frames are paced via wl_surface frame callbacks; keep swap interval 0. */
+    w->p_eglSwapInterval(w->egl_dpy, 0);
   }
 }
 
@@ -884,13 +902,65 @@ static void on_popup_xdg_surf_cfg(void *data, struct wl_proxy *xsurf, uint32_t s
 }
 static void (*popup_xdg_surf_listener[])(void) = {(void (*)(void))on_popup_xdg_surf_cfg};
 
+static int wayland_popup_alloc_buf(WaylandBackend *w, int pw, int ph) {
+  if (w->popup_buf) {
+    w->wl_proxy_marshal_flags(w->popup_buf, 0 /* destroy */, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    w->popup_buf = NULL;
+  }
+  if (w->popup_pool) {
+    w->wl_proxy_marshal_flags(w->popup_pool, 1 /* destroy */, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+    w->popup_pool = NULL;
+  }
+  if (w->popup_shm_data) {
+    munmap(w->popup_shm_data, w->popup_shm_size);
+    w->popup_shm_data = NULL;
+    w->popup_shm_size = 0;
+  }
+  size_t sz = (size_t)pw * (size_t)ph * 4u;
+  int fd = (int)syscall(SYS_memfd_create, "ui_engine_popup_shm", 0);
+  if (fd >= 0 && ftruncate(fd, (off_t)sz) != 0) {
+    close(fd);
+    fd = -1;
+  }
+  if (fd < 0)
+    return 0;
+  w->popup_shm_data = (uint32_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (w->popup_shm_data == MAP_FAILED) {
+    w->popup_shm_data = NULL;
+    close(fd);
+    return 0;
+  }
+  w->popup_shm_size = sz;
+  w->popup_pool = w->wl_proxy_marshal_flags(w->shm, 0 /* create_pool */, w->iface_shm_pool, 1, 0,
+                                            NULL, fd, (int32_t)sz);
+  close(fd);
+  if (!w->popup_pool)
+    return 0;
+  w->popup_buf = w->wl_proxy_marshal_flags(w->popup_pool, 0 /* create_buffer */, w->iface_buffer, 1,
+                                           0, NULL, (int32_t)0, (int32_t)pw, (int32_t)ph,
+                                           (int32_t)(pw * 4), (uint32_t)WL_SHM_FORMAT_XRGB8888);
+  if (!w->popup_buf)
+    return 0;
+  if (!w->popup_cpu) {
+    w->popup_cpu = cpu_renderer_create(pw, ph, 1);
+  } else {
+    cpu_renderer_resize(w->popup_cpu, pw, ph);
+    cpu_renderer_invalidate(w->popup_cpu);
+  }
+  if (!w->popup_cpu)
+    return 0;
+  w->popup_buf_w = pw;
+  w->popup_buf_h = ph;
+  return 1;
+}
+
 static void on_popup_configure(void *data, struct wl_proxy *p, int32_t x, int32_t y, int32_t pw,
                                int32_t ph) {
   (void)p;
   (void)x;
   (void)y;
   WaylandBackend *w = (WaylandBackend *)data;
-  if (pw > 0 && ph > 0) {
+  if (pw > 0 && ph > 0 && pw <= 4096 && ph <= 4096) {
     w->popup_w = pw;
     w->popup_h = ph;
   }
@@ -942,6 +1012,8 @@ void wayland_popup_close(WaylandBackend *w) {
     cpu_renderer_destroy(w->popup_cpu);
     w->popup_cpu = NULL;
   }
+  w->popup_buf_w = 0;
+  w->popup_buf_h = 0;
   if (w->display && w->wl_display_flush)
     w->wl_display_flush(w->display);
 }
@@ -1020,44 +1092,18 @@ int wayland_popup_open(WaylandBackend *w, int ax, int ay, int aw, int ah, int pw
   w->popup_down = 0;
   w->popup_clicked = 0;
 
-  /* Create SHM buffer for popup surface */
-  size_t sz = (size_t)pw * (size_t)ph * 4u;
-  int fd = (int)syscall(SYS_memfd_create, "ui_engine_popup_shm", 0);
-  if (fd >= 0 && ftruncate(fd, (off_t)sz) != 0) {
-    close(fd);
-    fd = -1;
-  }
-  if (fd < 0) {
+  if (!wayland_popup_alloc_buf(w, pw, ph)) {
     wayland_popup_close(w);
     return 0;
   }
-  w->popup_shm_data = (uint32_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  if (w->popup_shm_data == MAP_FAILED) {
-    w->popup_shm_data = NULL;
-    close(fd);
-    wayland_popup_close(w);
-    return 0;
-  }
-  w->popup_shm_size = sz;
-  w->popup_pool = w->wl_proxy_marshal_flags(w->shm, 0 /* create_pool */, w->iface_shm_pool, 1, 0,
-                                            NULL, fd, (int32_t)sz);
-  close(fd);
-  if (!w->popup_pool) {
-    wayland_popup_close(w);
-    return 0;
-  }
-  w->popup_buf = w->wl_proxy_marshal_flags(w->popup_pool, 0 /* create_buffer */, w->iface_buffer, 1,
-                                           0, NULL, (int32_t)0, (int32_t)pw, (int32_t)ph,
-                                           (int32_t)(pw * 4), (uint32_t)WL_SHM_FORMAT_XRGB8888);
-  if (!w->popup_buf) {
-    wayland_popup_close(w);
-    return 0;
-  }
-  w->popup_cpu = cpu_renderer_create(pw, ph, 1);
 
   w->wl_proxy_marshal_flags(w->popup_surface, 6 /* commit */, NULL, 1, 0);
   w->wl_display_roundtrip(w->display);
-  return w->popup_open ? 1 : 0;
+  if (!w->popup_open) {
+    wayland_popup_close(w);
+    return 0;
+  }
+  return 1;
 }
 
 int wayland_popup_is_open(WaylandBackend *w) { return (w && w->popup_open) ? 1 : 0; }
@@ -1079,8 +1125,15 @@ void wayland_popup_poll(WaylandBackend *w, UIInputState *out) {
 
 void wayland_popup_render(WaylandBackend *w, const DrawCmd *cmds, int cmd_count,
                           const uint8_t *text_buf, int text_len) {
-  if (!w || !w->popup_open || !w->popup_cpu || !w->popup_shm_data || !w->popup_surface ||
-      !w->popup_buf)
+  if (!w || !w->popup_open || !w->popup_surface)
+    return;
+  if (w->popup_w != w->popup_buf_w || w->popup_h != w->popup_buf_h) {
+    if (!wayland_popup_alloc_buf(w, w->popup_w, w->popup_h)) {
+      wayland_popup_close(w);
+      return;
+    }
+  }
+  if (!w->popup_cpu || !w->popup_shm_data || !w->popup_buf)
     return;
   UIFrameStats dummy;
   cpu_renderer_render(w->popup_cpu, cmds, cmd_count, text_buf, text_len, &dummy);

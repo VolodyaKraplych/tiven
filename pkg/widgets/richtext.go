@@ -1,7 +1,6 @@
 package widgets
 
 import (
-	"math"
 	"strings"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
@@ -58,12 +57,13 @@ type richBlock struct {
 // RichText is a Markdown and rich-text renderer.
 // with cached word-wrapping and smooth inertial scrolling via ScrollView.
 type RichText struct {
-	blocks    []richBlock
-	Scroll    *ScrollView
-	TotalH    float32
-	FontSize  int
-	lastWrapW float32
-	lastScale float32
+	blocks       []richBlock
+	Scroll       *ScrollView
+	TotalH       float32
+	FontSize     int
+	lastWrapW    float32
+	lastScale    float32
+	lastFontSize int
 }
 
 // NewRichText creates a RichText widget pre-parsed from Markdown source.
@@ -222,13 +222,22 @@ func (rt *RichText) computeHeights() {
 	rt.TotalH = total + 12
 }
 
-// ensureWrapped caches word-wrapped lines for contentW and scale.
+// ensureWrapped caches word-wrapped lines for contentW, scale, and FontSize.
 func (rt *RichText) ensureWrapped(contentW, scale float32) {
-	if math.Abs(float64(contentW-rt.lastWrapW)) < 1.0 && math.Abs(float64(scale-rt.lastScale)) < 0.01 {
+	dw := contentW - rt.lastWrapW
+	if dw < 0 {
+		dw = -dw
+	}
+	ds := scale - rt.lastScale
+	if ds < 0 {
+		ds = -ds
+	}
+	if dw < 1.0 && ds < 0.01 && rt.lastFontSize == rt.FontSize {
 		return
 	}
 	rt.lastWrapW = contentW
 	rt.lastScale = scale
+	rt.lastFontSize = rt.FontSize
 	for i := range rt.blocks {
 		b := &rt.blocks[i]
 		if b.Kind == blockRule || b.Kind == blockCode {
@@ -309,7 +318,14 @@ func wrapRichSpans(spans []richSpan, maxW float32, baseFont core.FontID, pxSize 
 				}
 			}
 			// Merge adjacent segments of same kind on the same line for fewer draw calls
-			if len(cur) > 0 && cur[len(cur)-1].Kind == sp.Kind && math.Abs(float64(cur[len(cur)-1].X+cur[len(cur)-1].W-cx)) < 0.5 {
+			gap := float32(0)
+			if len(cur) > 0 {
+				gap = cur[len(cur)-1].X + cur[len(cur)-1].W - cx
+				if gap < 0 {
+					gap = -gap
+				}
+			}
+			if len(cur) > 0 && cur[len(cur)-1].Kind == sp.Kind && gap < 0.5 {
 				cur[len(cur)-1].Text += word
 				cur[len(cur)-1].W += w
 			} else {
@@ -327,12 +343,13 @@ func wrapRichSpans(spans []richSpan, maxW float32, baseFont core.FontID, pxSize 
 
 // Update handles wheel scroll and scrollbar dragging. Returns true if redraw needed.
 func (rt *RichText) Update(r core.Rect, in *core.InputSnapshot, scale float32) bool {
+	_ = scale
 	if rt == nil || in == nil {
 		return false
 	}
 	rt.ensureScroll()
 	rt.Scroll.ContentHeight = rt.TotalH
-	return rt.Scroll.Update(r, in, scale)
+	return rt.Scroll.Update(r, in, 1.0)
 }
 
 // StepAnim advances smooth scroll inertia. Returns true while animating.
@@ -370,7 +387,10 @@ func (rt *RichText) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect
 
 	for i := range rt.blocks {
 		b := &rt.blocks[i]
-		if cy+b.Height >= inner.Y-16 && cy <= inner.Y+inner.H+16 {
+		if cy > inner.Y+inner.H+16 {
+			break
+		}
+		if cy+b.Height >= inner.Y-16 {
 			switch b.Kind {
 			case blockH1:
 				rt.drawWrapped(u, th, inner.X+padX, cy, 24, core.FontBold, 19, th.TextPrimary, accent, b.Wrapped)
@@ -409,7 +429,6 @@ func (rt *RichText) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect
 }
 
 func (rt *RichText) drawWrapped(u *render.UIBuilder, th *core.ThemePalette, x, y, lineH float32, baseFont core.FontID, pxSize int, baseCol, accent uint32, lines []richWrappedLine) {
-	th = core.ResolveTheme(th)
 	pillBg := th.InlineCodeBg
 	ly := y
 	for i := range lines {

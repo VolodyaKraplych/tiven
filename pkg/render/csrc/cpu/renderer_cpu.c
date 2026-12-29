@@ -23,6 +23,8 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #elif defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -41,7 +43,13 @@ typedef struct {
   int cmd_idx;
   ClipRect clip;
   int tx0, ty0, tx1, ty1;
+  int occl_x0, occl_y0, occl_x1, occl_y1;
 } PreparedCmd;
+
+static inline int cmd_coords_finite(const DrawCmd *c) {
+  return isfinite(c->x) && isfinite(c->y) && isfinite(c->w) && isfinite(c->h) &&
+         isfinite(c->radius) && isfinite(c->border_w);
+}
 
 static inline double now_ms(void) {
 #ifdef _WIN32
@@ -357,7 +365,10 @@ static void rasterize_tile(uint32_t *fb, int stride_px, int fb_w, int fb_h, int 
           continue;
 
         int pen_x = base_x;
+        int mono = run->monotonic;
         for (int gi = 0; gi < run->count; gi++) {
+          if (mono && pen_x - 4 >= active.x1)
+            break;
           const ShapedGlyph *sg = &run->glyphs[gi];
           int bw = sg->g.bw;
           int bh = sg->g.bh;
@@ -374,50 +385,100 @@ static void rasterize_tile(uint32_t *fb, int stride_px, int fb_w, int fb_h, int 
               int ax = sg->g.ax;
               int ay = sg->g.ay;
               if (ca == 255u) {
+                uint32_t opaque_col = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+#if defined(__AVX2__)
+                __m256i v_srb256 = _mm256_set1_epi32((int)((cr << 16) | cb));
+                __m256i v_sg256 = _mm256_set1_epi32((int)cg);
+                __m256i v_255_256 = _mm256_set1_epi16(255);
+                __m256i v_bias256 = _mm256_set1_epi16(128);
+                __m256i v_rbmask256 = _mm256_set1_epi32(0x00FF00FF);
+                __m256i v_gmask256 = _mm256_set1_epi32(0x000000FF);
+                __m256i v_alpha256 = _mm256_set1_epi32((int)0xFF000000u);
+                __m256i v_op256 = _mm256_set1_epi32((int)opaque_col);
+                __m128i v_srb128 = _mm256_castsi256_si128(v_srb256);
+                __m128i v_sg128 = _mm256_castsi256_si128(v_sg256);
+                __m128i v_255_128 = _mm256_castsi256_si128(v_255_256);
+                __m128i v_bias128 = _mm256_castsi256_si128(v_bias256);
+                __m128i v_rbmask128 = _mm256_castsi256_si128(v_rbmask256);
+                __m128i v_gmask128 = _mm256_castsi256_si128(v_gmask256);
+                __m128i v_alpha128 = _mm256_castsi256_si128(v_alpha256);
+                __m128i v_op128 = _mm256_castsi256_si128(v_op256);
+#elif defined(__SSE2__)
+                __m128i v_srb128 = _mm_set1_epi32((int)((cr << 16) | cb));
+                __m128i v_sg128 = _mm_set1_epi32((int)cg);
+                __m128i v_255_128 = _mm_set1_epi16(255);
+                __m128i v_bias128 = _mm_set1_epi16(128);
+                __m128i v_rbmask128 = _mm_set1_epi32(0x00FF00FF);
+                __m128i v_gmask128 = _mm_set1_epi32(0x000000FF);
+                __m128i v_alpha128 = _mm_set1_epi32((int)0xFF000000u);
+                __m128i v_op128 = _mm_set1_epi32((int)opaque_col);
+#endif
                 for (int py = y0; py < y1; py++) {
                   const uint8_t *__restrict arow =
                       atlas + (size_t)(ay + (py - gy0)) * (size_t)atlas_w + ax;
                   uint32_t *__restrict drow = fb + py * stride_px;
                   int px = x0;
 #if defined(__AVX2__)
-                  __m256i v_sr = _mm256_set1_epi32((int)cr);
-                  __m256i v_sg = _mm256_set1_epi32((int)cg);
-                  __m256i v_sb = _mm256_set1_epi32((int)cb);
-                  __m256i v_255 = _mm256_set1_epi32(255);
-                  __m256i v_128 = _mm256_set1_epi32(128);
-                  __m256i v_ff = _mm256_set1_epi32(0xFF);
-                  __m256i v_alpha = _mm256_set1_epi32((int)0xFF000000u);
                   for (; px + 8 <= x1; px += 8) {
                     uint64_t cov8;
                     memcpy(&cov8, arow + (px - gx0), 8);
                     if (cov8 == 0)
                       continue;
+                    if (cov8 == 0xFFFFFFFFFFFFFFFFULL) {
+                      _mm256_storeu_si256((__m256i *)(drow + px), v_op256);
+                      continue;
+                    }
                     __m128i c8 = _mm_cvtsi64_si128((long long)cov8);
                     __m256i v_sa = _mm256_cvtepu8_epi32(c8);
-                    __m256i v_inv = _mm256_sub_epi32(v_255, v_sa);
+                    v_sa = _mm256_or_si256(v_sa, _mm256_slli_epi32(v_sa, 16));
+                    __m256i v_inv = _mm256_sub_epi16(v_255_256, v_sa);
                     __m256i d = _mm256_loadu_si256((const __m256i *)(drow + px));
-                    __m256i dr = _mm256_and_si256(_mm256_srli_epi32(d, 16), v_ff);
-                    __m256i dg = _mm256_and_si256(_mm256_srli_epi32(d, 8), v_ff);
-                    __m256i db = _mm256_and_si256(d, v_ff);
-                    __m256i rn = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v_sr, v_sa),
-                                                                   _mm256_mullo_epi32(dr, v_inv)),
-                                                  v_128);
-                    __m256i gn = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v_sg, v_sa),
-                                                                   _mm256_mullo_epi32(dg, v_inv)),
-                                                  v_128);
-                    __m256i bn = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(v_sb, v_sa),
-                                                                   _mm256_mullo_epi32(db, v_inv)),
-                                                  v_128);
-                    __m256i ro =
-                        _mm256_srli_epi32(_mm256_add_epi32(rn, _mm256_srli_epi32(rn, 8)), 8);
-                    __m256i go =
-                        _mm256_srli_epi32(_mm256_add_epi32(gn, _mm256_srli_epi32(gn, 8)), 8);
-                    __m256i bo =
-                        _mm256_srli_epi32(_mm256_add_epi32(bn, _mm256_srli_epi32(bn, 8)), 8);
-                    __m256i out = _mm256_or_si256(
-                        v_alpha, _mm256_or_si256(_mm256_slli_epi32(ro, 16),
-                                                 _mm256_or_si256(_mm256_slli_epi32(go, 8), bo)));
+                    __m256i drb = _mm256_and_si256(d, v_rbmask256);
+                    __m256i dg = _mm256_and_si256(_mm256_srli_epi32(d, 8), v_gmask256);
+                    __m256i orb =
+                        _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(v_srb256, v_sa),
+                                                          _mm256_mullo_epi16(drb, v_inv)),
+                                         v_bias256);
+                    orb = _mm256_srli_epi16(_mm256_add_epi16(orb, _mm256_srli_epi16(orb, 8)), 8);
+                    __m256i og =
+                        _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(v_sg256, v_sa),
+                                                          _mm256_mullo_epi16(dg, v_inv)),
+                                         v_bias256);
+                    og = _mm256_srli_epi16(_mm256_add_epi16(og, _mm256_srli_epi16(og, 8)), 8);
+                    __m256i out =
+                        _mm256_or_si256(v_alpha256, _mm256_or_si256(orb, _mm256_slli_epi32(og, 8)));
                     _mm256_storeu_si256((__m256i *)(drow + px), out);
+                  }
+#endif
+#if defined(__AVX2__) || defined(__SSE2__)
+                  for (; px + 4 <= x1; px += 4) {
+                    uint32_t cov4;
+                    memcpy(&cov4, arow + (px - gx0), 4);
+                    if (cov4 == 0)
+                      continue;
+                    if (cov4 == 0xFFFFFFFFu) {
+                      _mm_storeu_si128((__m128i *)(drow + px), v_op128);
+                      continue;
+                    }
+                    __m128i c4 = _mm_cvtsi32_si128((int)cov4);
+                    c4 = _mm_unpacklo_epi8(c4, _mm_setzero_si128());
+                    __m128i v_sa = _mm_unpacklo_epi16(c4, _mm_setzero_si128());
+                    v_sa = _mm_or_si128(v_sa, _mm_slli_epi32(v_sa, 16));
+                    __m128i v_inv = _mm_sub_epi16(v_255_128, v_sa);
+                    __m128i d = _mm_loadu_si128((const __m128i *)(drow + px));
+                    __m128i drb = _mm_and_si128(d, v_rbmask128);
+                    __m128i dg = _mm_and_si128(_mm_srli_epi32(d, 8), v_gmask128);
+                    __m128i orb = _mm_add_epi16(
+                        _mm_add_epi16(_mm_mullo_epi16(v_srb128, v_sa), _mm_mullo_epi16(drb, v_inv)),
+                        v_bias128);
+                    orb = _mm_srli_epi16(_mm_add_epi16(orb, _mm_srli_epi16(orb, 8)), 8);
+                    __m128i og = _mm_add_epi16(
+                        _mm_add_epi16(_mm_mullo_epi16(v_sg128, v_sa), _mm_mullo_epi16(dg, v_inv)),
+                        v_bias128);
+                    og = _mm_srli_epi16(_mm_add_epi16(og, _mm_srli_epi16(og, 8)), 8);
+                    __m128i out =
+                        _mm_or_si128(v_alpha128, _mm_or_si128(orb, _mm_slli_epi32(og, 8)));
+                    _mm_storeu_si128((__m128i *)(drow + px), out);
                   }
 #elif defined(__ARM_NEON) || defined(__aarch64__)
                   uint8x8_t v_sr = vdup_n_u8((uint8_t)cr);
@@ -480,12 +541,12 @@ static void rasterize_tile(uint32_t *fb, int stride_px, int fb_w, int fb_h, int 
       }
 
       /* Built-in 8x8 ASCII fallback */
-      int scale = (int)c->w / 8;
+      int scale = (int)roundf(c->w) / 8;
       if (scale < 1)
         scale = 1;
       int len = (int)c->border_color;
       int off = (int)c->color2;
-      if (off < 0 || len <= 0 || off + len > text_len)
+      if (off < 0 || len <= 0 || off > text_len || len > text_len - off)
         continue;
       int gx0 = (int)c->x;
       int gy0 = (int)c->y;
@@ -1103,6 +1164,14 @@ static void rasterize_tile(uint32_t *fb, int stride_px, int fb_w, int fb_h, int 
     if (in_x1 > rx1)
       in_x1 = rx1;
 
+    int cap_mx0 = (int)ceilf(c->x + rad - 0.5f);
+    int cap_mx1 = (int)floorf(c->x + c->w - rad - 0.5f) + 1;
+    if (cap_mx0 < rx0)
+      cap_mx0 = rx0;
+    if (cap_mx1 > rx1)
+      cap_mx1 = rx1;
+    float by_r = by - rad;
+
     for (int y = ry0; y < ry1; y++) {
       uint32_t fill =
           has_grad ? lerp_color(c->color, c->color2, ((float)y - c->y) * inv_h) : c->color;
@@ -1116,6 +1185,26 @@ static void rasterize_tile(uint32_t *fb, int stride_px, int fb_w, int fb_h, int 
         if (in_x1 < rx1)
           rasterize_sdf_span(row_ptr, in_x1, rx1, cx, fy, bx, by, rad, c->border_w, fill,
                              c->border_color);
+      } else if (cap_mx1 > cap_mx0 && fabsf(fy) >= by_r) {
+        if (rx0 < cap_mx0)
+          rasterize_sdf_span(row_ptr, rx0, cap_mx0, cx, fy, bx, by, rad, c->border_w, fill,
+                             c->border_color);
+        float d_flat = fabsf(fy) - by;
+        if (d_flat <= 0.5f) {
+          float cov = d_flat < -0.5f ? 1.0f : (0.5f - d_flat);
+          int is_b = (c->border_w > 0.0f) && d_flat > -c->border_w;
+          uint32_t flat_col = is_b ? c->border_color : fill;
+          uint32_t flat_a = (uint32_t)((float)(flat_col >> 24) * cov);
+          if (flat_a == 255u) {
+            blend_span_solid(row_ptr + cap_mx0, cap_mx1 - cap_mx0, flat_col);
+          } else if (flat_a != 0u) {
+            rasterize_sdf_span(row_ptr, cap_mx0, cap_mx1, cx, fy, bx, by, rad, c->border_w, fill,
+                               c->border_color);
+          }
+        }
+        if (cap_mx1 < rx1)
+          rasterize_sdf_span(row_ptr, cap_mx1, rx1, cx, fy, bx, by, rad, c->border_w, fill,
+                             c->border_color);
       } else {
         rasterize_sdf_span(row_ptr, rx0, rx1, cx, fy, bx, by, rad, c->border_w, fill,
                            c->border_color);
@@ -1123,6 +1212,11 @@ static void rasterize_tile(uint32_t *fb, int stride_px, int fb_w, int fb_h, int 
     }
   }
 }
+
+typedef struct {
+  CpuRenderer *r;
+  int tid;
+} WorkerArg;
 
 /* Persistent worker thread pool */
 struct CpuRenderer {
@@ -1141,12 +1235,13 @@ struct CpuRenderer {
   int prep_cap;
   int prep_count;
   uint8_t *tile_dirty;
+  int *tile_occl;
   int *tile_counts;
   int *tile_offsets;
   int *tile_cursor;
   int *tile_bins;
   int tile_bins_cap;
-  int next_dirty_idx;
+  _Alignas(64) int next_dirty_idx;
 
   uint32_t *glass_snap;
   size_t glass_snap_cap;
@@ -1167,6 +1262,7 @@ struct CpuRenderer {
   int job_atlas_w;
 
   int num_threads;
+  WorkerArg worker_args[MAX_WORKERS];
 #ifdef _WIN32
   HANDLE workers[MAX_WORKERS];
   CRITICAL_SECTION mu;
@@ -1222,7 +1318,7 @@ static void run_worker_slice(CpuRenderer *r, int tid) {
 
 static void dispatch_dirty_tiles(CpuRenderer *r) {
   r->next_dirty_idx = 0;
-  if (r->num_threads > 1 && r->dirty_count >= 8) {
+  if (r->num_threads > 1 && r->dirty_count >= 28) {
 #ifdef _WIN32
     EnterCriticalSection(&r->mu);
     r->active_workers = r->num_threads - 1;
@@ -1256,13 +1352,6 @@ static void dispatch_dirty_tiles(CpuRenderer *r) {
     run_worker_slice(r, 0);
   }
 }
-
-typedef struct {
-  CpuRenderer *r;
-  int tid;
-} WorkerArg;
-
-static WorkerArg g_worker_args[MAX_WORKERS];
 
 #ifdef _WIN32
 static DWORD WINAPI worker_loop(LPVOID arg) {
@@ -1326,7 +1415,11 @@ static void *worker_loop(void *arg) {
 }
 #endif
 
-static void alloc_buffers(CpuRenderer *r, int width, int height) {
+static int alloc_buffers(CpuRenderer *r, int width, int height) {
+  if (width < 1)
+    width = 1;
+  if (height < 1)
+    height = 1;
   r->width = width;
   r->height = height;
   r->stride_px = ((width + STRIDE_ALIGN_PX - 1) / STRIDE_ALIGN_PX) * STRIDE_ALIGN_PX;
@@ -1352,9 +1445,10 @@ static void alloc_buffers(CpuRenderer *r, int width, int height) {
       r->fb = NULL;
 #endif
     r->fb_cap_bytes = r->fb ? new_cap : 0;
-    if (r->fb)
-      memset(r->fb, 0, fb_bytes);
   }
+  if (!r->fb)
+    return -1;
+  memset(r->fb, 0, fb_bytes);
 
   if (r->total_tiles > r->tiles_cap) {
     free(r->prev_hashes);
@@ -1362,6 +1456,7 @@ static void alloc_buffers(CpuRenderer *r, int width, int height) {
     free(r->scroll_skip);
     free(r->dirty_list);
     free(r->tile_dirty);
+    free(r->tile_occl);
     free(r->tile_counts);
     free(r->tile_offsets);
     free(r->tile_cursor);
@@ -1371,15 +1466,22 @@ static void alloc_buffers(CpuRenderer *r, int width, int height) {
     r->scroll_skip = (uint8_t *)calloc((size_t)new_tcap, 1);
     r->dirty_list = (int *)malloc((size_t)new_tcap * sizeof(int));
     r->tile_dirty = (uint8_t *)calloc((size_t)new_tcap, 1);
+    r->tile_occl = (int *)calloc((size_t)new_tcap, sizeof(int));
     r->tile_counts = (int *)calloc((size_t)new_tcap, sizeof(int));
     r->tile_offsets = (int *)calloc((size_t)new_tcap + 1, sizeof(int));
     r->tile_cursor = (int *)calloc((size_t)new_tcap, sizeof(int));
+    if (!r->prev_hashes || !r->curr_hashes || !r->scroll_skip || !r->dirty_list || !r->tile_dirty ||
+        !r->tile_occl || !r->tile_counts || !r->tile_offsets || !r->tile_cursor) {
+      r->tiles_cap = 0;
+      return -1;
+    }
     r->tiles_cap = new_tcap;
   } else if (r->scroll_skip) {
     memset(r->scroll_skip, 0, (size_t)r->total_tiles);
   }
   if (r->prev_hashes)
     memset(r->prev_hashes, 0xA5, (size_t)r->total_tiles * sizeof(uint32_t));
+  return 0;
 }
 
 CpuRenderer *cpu_renderer_create(int width, int height, int num_threads) {
@@ -1392,25 +1494,50 @@ CpuRenderer *cpu_renderer_create(int width, int height, int num_threads) {
   if (num_threads > MAX_WORKERS)
     num_threads = MAX_WORKERS;
   r->num_threads = num_threads;
-  alloc_buffers(r, width, height);
+  if (alloc_buffers(r, width, height) != 0) {
+#ifdef _WIN32
+    if (r->fb)
+      _aligned_free(r->fb);
+#else
+    free(r->fb);
+#endif
+    free(r->prev_hashes);
+    free(r->curr_hashes);
+    free(r->scroll_skip);
+    free(r->dirty_list);
+    free(r->tile_dirty);
+    free(r->tile_occl);
+    free(r->tile_counts);
+    free(r->tile_offsets);
+    free(r->tile_cursor);
+    free(r);
+    return NULL;
+  }
 
 #ifdef _WIN32
   InitializeCriticalSection(&r->mu);
   InitializeConditionVariable(&r->cv_start);
   InitializeConditionVariable(&r->cv_done);
   for (int t = 1; t < r->num_threads; t++) {
-    g_worker_args[t].r = r;
-    g_worker_args[t].tid = t;
-    r->workers[t] = CreateThread(NULL, 0, worker_loop, &g_worker_args[t], 0, NULL);
+    r->worker_args[t].r = r;
+    r->worker_args[t].tid = t;
+    r->workers[t] = CreateThread(NULL, 0, worker_loop, &r->worker_args[t], 0, NULL);
+    if (!r->workers[t]) {
+      r->num_threads = t;
+      break;
+    }
   }
 #else
   pthread_mutex_init(&r->mu, NULL);
   pthread_cond_init(&r->cv_start, NULL);
   pthread_cond_init(&r->cv_done, NULL);
   for (int t = 1; t < r->num_threads; t++) {
-    g_worker_args[t].r = r;
-    g_worker_args[t].tid = t;
-    pthread_create(&r->workers[t], NULL, worker_loop, &g_worker_args[t]);
+    r->worker_args[t].r = r;
+    r->worker_args[t].tid = t;
+    if (pthread_create(&r->workers[t], NULL, worker_loop, &r->worker_args[t]) != 0) {
+      r->num_threads = t;
+      break;
+    }
   }
 #endif
   return r;
@@ -1455,6 +1582,7 @@ void cpu_renderer_destroy(CpuRenderer *r) {
   free(r->dirty_list);
   free(r->prep_cmds);
   free(r->tile_dirty);
+  free(r->tile_occl);
   free(r->tile_counts);
   free(r->tile_offsets);
   free(r->tile_cursor);
@@ -1498,6 +1626,12 @@ static int apply_scroll_blits(CpuRenderer *r, const DrawCmd *cmds, int cmd_count
 
 void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
                          const uint8_t *text_buf, int text_len, UIFrameStats *out_stats) {
+  if (!r || !r->fb || !r->prev_hashes || !r->curr_hashes || !r->dirty_list || !r->tile_dirty ||
+      !r->tile_occl || !r->tile_counts || !r->tile_offsets || !r->tile_cursor) {
+    return;
+  }
+  if (cmd_count < 0)
+    cmd_count = 0;
   double t0 = now_ms();
   int total = r->total_tiles;
   for (int i = 0; i < total; i++)
@@ -1505,31 +1639,43 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
 
   /* Pre-shape & rasterize all text on main thread so workers only read immutable atlas */
   if (cmd_count > r->frame_runs_cap) {
-    r->frame_runs_cap = cmd_count + 128;
-    r->frame_runs =
-        (const ShapedRun **)realloc(r->frame_runs, (size_t)r->frame_runs_cap * sizeof(ShapedRun *));
+    int new_cap = cmd_count + 128;
+    const ShapedRun **nr =
+        (const ShapedRun **)realloc(r->frame_runs, (size_t)new_cap * sizeof(ShapedRun *));
+    if (!nr)
+      return;
+    r->frame_runs = nr;
+    r->frame_runs_cap = new_cap;
   }
   if (cmd_count > r->prep_cap) {
-    r->prep_cap = cmd_count + 128;
-    r->prep_cmds = (PreparedCmd *)realloc(r->prep_cmds, (size_t)r->prep_cap * sizeof(PreparedCmd));
+    int new_cap = cmd_count + 128;
+    PreparedCmd *np = (PreparedCmd *)realloc(r->prep_cmds, (size_t)new_cap * sizeof(PreparedCmd));
+    if (!np)
+      return;
+    r->prep_cmds = np;
+    r->prep_cap = new_cap;
   }
   int use_ft = font_engine_is_active();
   uint32_t gen_before = use_ft ? font_atlas_reset_gen() : 0;
   for (int pass = 0; pass < 2; pass++) {
     if (use_ft)
-      font_begin_frame();
+      font_shape_batch_begin();
     for (int i = 0; i < cmd_count; i++) {
       r->frame_runs[i] = NULL;
       if (use_ft && (cmds[i].kind == UI_CMD_TEXT || cmds[i].kind == UI_CMD_TEXT_SDF)) {
+        if ((cmds[i].color >> 24) == 0 || !cmd_coords_finite(&cmds[i]))
+          continue;
         int off = (int)cmds[i].color2;
         int len = (int)cmds[i].border_color;
-        if (off >= 0 && len > 0 && off + len <= text_len) {
+        if (off >= 0 && len > 0 && off <= text_len && len <= text_len - off) {
           int px = (int)roundf(cmds[i].w);
           int fid = (int)roundf(cmds[i].h);
-          r->frame_runs[i] = font_shape_text(text_buf + off, len, fid, px);
+          r->frame_runs[i] = font_shape_text_locked(text_buf + off, len, fid, px);
         }
       }
     }
+    if (use_ft)
+      font_shape_batch_end();
     if (!use_ft)
       break;
     uint32_t gen_after = font_atlas_reset_gen();
@@ -1544,39 +1690,64 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
 
   int min_tx = r->tiles_x, min_ty = r->tiles_y, max_tx = -1, max_ty = -1;
   int scroll_saved = apply_scroll_blits(r, cmds, cmd_count, &min_tx, &min_ty, &max_tx, &max_ty);
+  int has_scroll_skip = (scroll_saved > 0);
 
   /* Per-tile hashing + PreparedCmd collection (respecting clip stack) */
   ClipRect cstack[MAX_CLIP_DEPTH];
   int ctop = 0;
+  int clip_overflow = 0;
   cstack[0] = (ClipRect){0, 0, r->width, r->height};
   int prep_count = 0;
   int first_glass_prep = -1;
+  int has_any_occl = 0;
   int gy0 = r->height, gy1 = 0;
 
   for (int i = 0; i < cmd_count; i++) {
     const DrawCmd *c = &cmds[i];
     if (c->kind == UI_CMD_CLIP_PUSH) {
-      if (ctop + 1 < MAX_CLIP_DEPTH) {
+      if (ctop + 1 < MAX_CLIP_DEPTH && isfinite(c->x) && isfinite(c->y) && isfinite(c->w) &&
+          isfinite(c->h)) {
         ClipRect nc = {(int)floorf(c->x), (int)floorf(c->y), (int)ceilf(c->x + c->w),
                        (int)ceilf(c->y + c->h)};
         cstack[ctop + 1] = clip_intersect(cstack[ctop], nc);
         ctop++;
+      } else {
+        clip_overflow++;
       }
       continue;
     }
     if (c->kind == UI_CMD_CLIP_POP) {
-      if (ctop > 0)
+      if (clip_overflow > 0)
+        clip_overflow--;
+      else if (ctop > 0)
         ctop--;
       continue;
     }
     if (c->kind == UI_CMD_SCROLL_BLIT)
+      continue;
+    if (!cmd_coords_finite(c))
       continue;
 
     ClipRect clip = cstack[ctop];
     if (clip.x0 >= clip.x1 || clip.y0 >= clip.y1)
       continue;
 
+    if (c->kind == UI_CMD_TEXT || c->kind == UI_CMD_TEXT_SDF || c->kind == UI_CMD_LINE ||
+        c->kind == UI_CMD_SHADOW) {
+      if ((c->color >> 24) == 0)
+        continue;
+    } else if (c->kind == UI_CMD_RECT) {
+      if ((c->color >> 24) == 0 && (c->color2 >> 24) == 0 &&
+          (c->border_w <= 0.0f || (c->border_color >> 24) == 0)) {
+        continue;
+      }
+    } else if (c->kind == UI_CMD_IMAGE) {
+      if (c->color != 0 && (c->color >> 24) == 0)
+        continue;
+    }
+
     float x0 = c->x, y0 = c->y, x1, y1;
+    int occl_x0 = 0, occl_y0 = 0, occl_x1 = 0, occl_y1 = 0;
     uint32_t chash = 2166136261u;
     chash = fnv1a_u32(chash, (uint32_t)c->kind);
     chash = fnv1a_u32(chash, (uint32_t)(int)roundf(c->x * 16.0f));
@@ -1586,6 +1757,8 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
     chash = fnv1a_u32(chash, (uint32_t)clip.x1 ^ ((uint32_t)clip.y1 << 16));
 
     if (c->kind == UI_CMD_SHADOW) {
+      if (c->w <= 0.0f || c->h <= 0.0f)
+        continue;
       float blur = c->border_w > 1.0f ? c->border_w : 1.0f;
       float pad = ceilf(blur * 1.65f);
       x0 = c->x - pad;
@@ -1595,6 +1768,7 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
       chash = fnv1a_u32(chash, (uint32_t)(int)roundf(c->w * 16.0f));
       chash = fnv1a_u32(chash, (uint32_t)(int)roundf(c->h * 16.0f));
       chash = fnv1a_u32(chash, (uint32_t)(int)(blur * 10.0f));
+      chash = fnv1a_u32(chash, (uint32_t)(int)(c->radius * 10.0f));
     } else if (c->kind == UI_CMD_LINE) {
       float half_w = (c->border_w > 0.25f ? c->border_w : 1.0f) * 0.5f + 2.0f;
       x0 = (c->x < c->w ? c->x : c->w) - half_w;
@@ -1614,15 +1788,18 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
         x0 -= 2.0f;
         y0 -= 2.0f;
       } else {
-        int scale = (int)c->w / 8;
+        int scale = (int)roundf(c->w) / 8;
         if (scale < 1)
           scale = 1;
         x1 = x0 + (float)(len * 8 * scale);
         y1 = y0 + (float)(8 * scale);
       }
-      chash = fnv1a_u32(chash, (uint32_t)(int)c->w);
-      chash = fnv1a_u32(chash, (uint32_t)(int)c->h);
-      if (off >= 0 && len > 0 && off + len <= text_len) {
+      chash = fnv1a_u32(chash, (uint32_t)(int)roundf(c->w));
+      chash = fnv1a_u32(chash, (uint32_t)(int)roundf(c->h));
+      if (run && len <= 256) {
+        chash = fnv1a_u32(chash, (uint32_t)run->hash);
+        chash = fnv1a_u32(chash, (uint32_t)(run->hash >> 32));
+      } else if (off >= 0 && len > 0 && off <= text_len && len <= text_len - off) {
         for (int k = 0; k < len; k++) {
           chash = (chash ^ text_buf[off + k]) * 0x9E3779B1u;
         }
@@ -1647,6 +1824,35 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
       chash = fnv1a_u32(chash, c->border_color);
       chash = fnv1a_u32(chash, (uint32_t)(int)(c->radius * 10.0f));
       chash = fnv1a_u32(chash, (uint32_t)(int)(c->border_w * 10.0f));
+      if (c->kind == UI_CMD_RECT && (c->color >> 24) == 255u &&
+          (c->color2 == 0 || c->color2 == c->color)) {
+        if (c->radius <= 0.5f && c->border_w <= 0.0f) {
+          occl_x0 = (int)ceilf(c->x);
+          occl_y0 = (int)ceilf(c->y);
+          occl_x1 = (int)floorf(c->x + c->w);
+          occl_y1 = (int)floorf(c->y + c->h);
+        } else {
+          float pad_x = c->radius + c->border_w + 0.5f;
+          float pad_y = c->border_w + 0.5f;
+          occl_x0 = (int)ceilf(c->x + pad_x);
+          occl_y0 = (int)ceilf(c->y + pad_y);
+          occl_x1 = (int)floorf(c->x + c->w - pad_x);
+          occl_y1 = (int)floorf(c->y + c->h - pad_y);
+        }
+        if (occl_x0 < clip.x0)
+          occl_x0 = clip.x0;
+        if (occl_y0 < clip.y0)
+          occl_y0 = clip.y0;
+        if (occl_x1 > clip.x1)
+          occl_x1 = clip.x1;
+        if (occl_y1 > clip.y1)
+          occl_y1 = clip.y1;
+        if (occl_x1 - occl_x0 >= TILE_W && occl_y1 - occl_y0 >= TILE_H) {
+          has_any_occl = 1;
+        } else {
+          occl_x0 = occl_y0 = occl_x1 = occl_y1 = 0;
+        }
+      }
     }
 
     int ix0 = (int)floorf(x0);
@@ -1691,6 +1897,10 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
     r->prep_cmds[prep_count].ty0 = ty0;
     r->prep_cmds[prep_count].tx1 = tx1;
     r->prep_cmds[prep_count].ty1 = ty1;
+    r->prep_cmds[prep_count].occl_x0 = occl_x0;
+    r->prep_cmds[prep_count].occl_y0 = occl_y0;
+    r->prep_cmds[prep_count].occl_x1 = occl_x1;
+    r->prep_cmds[prep_count].occl_y1 = occl_y1;
     prep_count++;
 
     for (int ty = ty0; ty <= ty1; ty++) {
@@ -1705,7 +1915,7 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
   for (int i = 0; i < total; i++) {
     if (r->curr_hashes[i] != r->prev_hashes[i]) {
       r->prev_hashes[i] = r->curr_hashes[i];
-      if (r->scroll_skip[i]) {
+      if (has_scroll_skip && r->scroll_skip[i]) {
         /* Surviving scrolled tile: pixels already shifted by memmove. */
         r->tile_dirty[i] = 0;
         continue;
@@ -1727,21 +1937,73 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
     }
   }
 
+  int glass_dirty = 0;
+  int dirty_gy0 = r->height, dirty_gy1 = 0;
   r->prep_count = prep_count;
   if (dcount > 0) {
     /* Per-tile command binning using preallocated arrays. */
     for (int d = 0; d < dcount; d++) {
-      r->tile_counts[r->dirty_list[d]] = 0;
+      int tidx = r->dirty_list[d];
+      r->tile_counts[tidx] = 0;
+      r->tile_occl[tidx] = 0;
     }
     int tx_stride = r->tiles_x;
+    if (has_any_occl) {
+      int occl_limit = first_glass_prep >= 0 ? first_glass_prep : prep_count;
+      for (int p = 0; p < occl_limit; p++) {
+        const PreparedCmd *pc = &r->prep_cmds[p];
+        if (pc->occl_x1 <= pc->occl_x0)
+          continue;
+        int otx0 = (pc->occl_x0 + TILE_W - 1) / TILE_W;
+        int oty0 = (pc->occl_y0 + TILE_H - 1) / TILE_H;
+        int otx1 = (pc->occl_x1 / TILE_W) - 1;
+        int oty1 = (pc->occl_y1 / TILE_H) - 1;
+        if (pc->occl_x1 >= r->width)
+          otx1 = r->tiles_x - 1;
+        if (pc->occl_y1 >= r->height)
+          oty1 = r->tiles_y - 1;
+        if (otx0 < min_tx)
+          otx0 = min_tx;
+        if (oty0 < min_ty)
+          oty0 = min_ty;
+        if (otx1 > max_tx)
+          otx1 = max_tx;
+        if (oty1 > max_ty)
+          oty1 = max_ty;
+        for (int ty = oty0; ty <= oty1; ty++) {
+          int row_base = ty * tx_stride;
+          for (int tx = otx0; tx <= otx1; tx++) {
+            int tidx = row_base + tx;
+            if (r->tile_dirty[tidx])
+              r->tile_occl[tidx] = p;
+          }
+        }
+      }
+    }
     for (int p = 0; p < prep_count; p++) {
       const PreparedCmd *pc = &r->prep_cmds[p];
-      for (int ty = pc->ty0; ty <= pc->ty1; ty++) {
+      if (pc->tx1 < min_tx || pc->tx0 > max_tx || pc->ty1 < min_ty || pc->ty0 > max_ty)
+        continue;
+      int cty0 = pc->ty0 < min_ty ? min_ty : pc->ty0;
+      int cty1 = pc->ty1 > max_ty ? max_ty : pc->ty1;
+      int ctx0 = pc->tx0 < min_tx ? min_tx : pc->tx0;
+      int ctx1 = pc->tx1 > max_tx ? max_tx : pc->tx1;
+      int is_glass = (first_glass_prep >= 0 && cmds[pc->cmd_idx].kind == UI_CMD_GLASS);
+      for (int ty = cty0; ty <= cty1; ty++) {
         int row_base = ty * tx_stride;
-        for (int tx = pc->tx0; tx <= pc->tx1; tx++) {
+        for (int tx = ctx0; tx <= ctx1; tx++) {
           int tidx = row_base + tx;
-          if (r->tile_dirty[tidx]) {
+          if (r->tile_dirty[tidx] && p >= r->tile_occl[tidx]) {
             r->tile_counts[tidx]++;
+            if (is_glass) {
+              glass_dirty = 1;
+              int tpy0 = ty * TILE_H;
+              int tpy1 = (ty + 1) * TILE_H;
+              if (tpy0 < dirty_gy0)
+                dirty_gy0 = tpy0;
+              if (tpy1 > dirty_gy1)
+                dirty_gy1 = tpy1;
+            }
           }
         }
       }
@@ -1757,17 +2019,26 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
       int new_cap = total_refs + (total_refs >> 1);
       if (new_cap < 4096)
         new_cap = 4096;
-      r->tile_bins = (int *)realloc(r->tile_bins, (size_t)new_cap * sizeof(int));
-      r->tile_bins_cap = r->tile_bins ? new_cap : 0;
+      int *nb = (int *)realloc(r->tile_bins, (size_t)new_cap * sizeof(int));
+      if (nb) {
+        r->tile_bins = nb;
+        r->tile_bins_cap = new_cap;
+      }
     }
-    if (r->tile_bins && total_refs > 0) {
+    if (r->tile_bins && total_refs <= r->tile_bins_cap && total_refs > 0) {
       for (int p = 0; p < prep_count; p++) {
         const PreparedCmd *pc = &r->prep_cmds[p];
-        for (int ty = pc->ty0; ty <= pc->ty1; ty++) {
+        if (pc->tx1 < min_tx || pc->tx0 > max_tx || pc->ty1 < min_ty || pc->ty0 > max_ty)
+          continue;
+        int cty0 = pc->ty0 < min_ty ? min_ty : pc->ty0;
+        int cty1 = pc->ty1 > max_ty ? max_ty : pc->ty1;
+        int ctx0 = pc->tx0 < min_tx ? min_tx : pc->tx0;
+        int ctx1 = pc->tx1 > max_tx ? max_tx : pc->tx1;
+        for (int ty = cty0; ty <= cty1; ty++) {
           int row_base = ty * tx_stride;
-          for (int tx = pc->tx0; tx <= pc->tx1; tx++) {
+          for (int tx = ctx0; tx <= ctx1; tx++) {
             int tidx = row_base + tx;
-            if (r->tile_dirty[tidx]) {
+            if (r->tile_dirty[tidx] && p >= r->tile_occl[tidx]) {
               r->tile_bins[r->tile_cursor[tidx]++] = p;
             }
           }
@@ -1787,7 +2058,7 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
   r->job_atlas_w = aw;
 
   if (dcount > 0 && r->tile_bins) {
-    if (first_glass_prep < 0) {
+    if (first_glass_prep < 0 || !glass_dirty) {
       r->job_phase_mode = 0;
       r->job_glass_split = 0;
       dispatch_dirty_tiles(r);
@@ -1797,9 +2068,11 @@ void cpu_renderer_render(CpuRenderer *r, const DrawCmd *cmds, int cmd_count,
       r->job_glass_split = first_glass_prep;
       dispatch_dirty_tiles(r);
 
-      /* Snapshot the immutable backdrop band covering all glass panels (+-2 px halo). */
-      int snap_y0 = gy0 > 2 ? gy0 - 2 : 0;
-      int snap_y1 = gy1 + 2 < r->height ? gy1 + 2 : r->height;
+      /* Snapshot the immutable backdrop band covering dirty glass tiles (+-2 px halo). */
+      int band_y0 = gy0 > dirty_gy0 ? gy0 : dirty_gy0;
+      int band_y1 = gy1 < dirty_gy1 ? gy1 : dirty_gy1;
+      int snap_y0 = band_y0 > 2 ? band_y0 - 2 : 0;
+      int snap_y1 = band_y1 + 2 < r->height ? band_y1 + 2 : r->height;
       if (snap_y1 > snap_y0) {
         size_t snap_bytes = (size_t)(snap_y1 - snap_y0) * (size_t)r->stride_px * sizeof(uint32_t);
         if (snap_bytes > r->glass_snap_cap) {

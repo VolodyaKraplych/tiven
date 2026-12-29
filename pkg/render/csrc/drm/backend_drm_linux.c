@@ -969,7 +969,10 @@ void drm_backend_wait(DrmBackend *d, int timeout_ms) {
     pfds[i].events = POLLIN;
     pfds[i].revents = 0;
   }
-  poll(pfds, (nfds_t)d->input_count, timeout_ms);
+  int ret;
+  do {
+    ret = poll(pfds, (nfds_t)d->input_count, timeout_ms);
+  } while (ret < 0 && errno == EINTR);
 }
 
 void drm_backend_set_vsync(DrmBackend *d, int vsync) {
@@ -1056,7 +1059,11 @@ void drm_backend_render(DrmBackend *d, const DrawCmd *cmds, int cmd_count, const
           .version = 2, .vblank_handler = NULL, .page_flip_handler = on_drm_page_flip};
       struct pollfd pfd = {.fd = d->fd, .events = POLLIN};
       while (d->flip_pending) {
-        if (poll(&pfd, 1, 100) <= 0)
+        int pr;
+        do {
+          pr = poll(&pfd, 1, 100);
+        } while (pr < 0 && errno == EINTR);
+        if (pr <= 0)
           break;
         if (pfd.revents & POLLIN)
           d->drmHandleEvent(d->fd, &evctx);
