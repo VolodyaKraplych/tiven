@@ -3,9 +3,11 @@
 package render
 
 /*
-#cgo linux,!android CFLAGS: -O3 -march=native -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+#cgo linux,!android,amd64 CFLAGS: -O3 -msse2 -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+#cgo linux,!android,!amd64 CFLAGS: -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
 #cgo linux,!android LDFLAGS: -lm -ldl -lpthread
-#cgo windows CFLAGS: -O3 -msse2 -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+#cgo windows,amd64 CFLAGS: -O3 -msse2 -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+#cgo windows,!amd64 CFLAGS: -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
 #cgo windows LDFLAGS: -lgdi32 -luser32 -lkernel32 -lshell32 -ldwmapi -lm
 #cgo darwin CFLAGS: -O3 -ffast-math -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
 #cgo darwin LDFLAGS: -framework Cocoa -framework CoreGraphics -lm -lpthread
