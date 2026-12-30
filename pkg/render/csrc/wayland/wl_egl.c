@@ -661,9 +661,10 @@ static void wayland_render_egl(WaylandBackend *w, const DrawCmd *cmds, int cmd_c
   }
 
   /* Compute dirty bounding box vs previous frame instances */
+  int was_forced = w->egl_force_full;
   int dx0 = w->phys_w, dy0 = w->phys_h, dx1 = 0, dy1 = 0;
   int any_dirty = 0;
-  if (w->egl_force_full || w->prev_inst_count == 0) {
+  if (was_forced || w->prev_inst_count == 0) {
     dx0 = 0;
     dy0 = 0;
     dx1 = w->phys_w;
@@ -833,6 +834,15 @@ static void wayland_render_egl(WaylandBackend *w, const DrawCmd *cmds, int cmd_c
     }
   }
   w->egl_force_full = 0;
+
+  if (!was_forced && !any_dirty && use_scissor && rx1 <= rx0 && ry1 <= ry0 &&
+      (!w->using_ft_atlas || w->uploaded_atlas_ver == font_atlas_version())) {
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->total_tiles = count;
+    out_stats->render_ms = wl_now_ms() - t0;
+    out_stats->present_ms = 0.0;
+    return;
+  }
 
   /* Select instances to upload & draw */
   const GpuInstance *upload_ptr = w->inst_buf;

@@ -947,6 +947,7 @@ void drm_backend_poll(DrmBackend *d, UIInputState *out) {
   out->height = d->height;
   out->scale = 1.0f;
   out->should_close = d->should_close;
+  d->should_close = 0;
   out->key_pressed = d->key_pressed;
   out->mods = d->mods;
   out->text_len = d->text_len;

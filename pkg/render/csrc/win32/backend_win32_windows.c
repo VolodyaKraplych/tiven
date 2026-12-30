@@ -36,7 +36,7 @@ typedef struct Win32Backend {
   int first_frame;
   int threads;
   int mouse_x, mouse_y, mouse_down, clicked, right_clicked, scroll_y;
-  int key_pressed, mods, text_len, should_close, resized;
+  int key_pressed, mods, text_len, should_close, destroyed, resized;
   char text_utf8[32];
   int dnd_dropped;
   char dnd_buf[2048];
@@ -150,7 +150,10 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
   switch (msg) {
   case WM_CLOSE:
+    w->should_close = 1;
+    return 0;
   case WM_DESTROY:
+    w->destroyed = 1;
     w->should_close = 1;
     return 0;
   case WM_GETMINMAXINFO: {
@@ -329,6 +332,9 @@ static LRESULT CALLBACK win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
       w->key_pressed = UI_KEY_F12;
       break;
     default:
+      if (msg == WM_SYSKEYDOWN && wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+      }
       if (w->mods & (UI_MOD_CTRL | UI_MOD_ALT | UI_MOD_SUPER)) {
         if (wp >= 'A' && wp <= 'Z') {
           w->key_pressed = (int)(wp - 'A' + 'a');
@@ -457,7 +463,8 @@ void win32_backend_poll(Win32Backend *w, UIInputState *out) {
   out->height = w->height;
   out->scale = w->scale;
   out->resized = w->resized;
-  out->should_close = w->should_close;
+  out->should_close = (w->should_close || w->destroyed) ? 1 : 0;
+  w->should_close = 0;
   out->is_csd = w->is_csd;
   out->is_maximized = w->is_maximized;
   out->key_pressed = w->key_pressed;
@@ -562,7 +569,6 @@ void win32_window_action(Win32Backend *w, int action) {
     break;
   case UI_WIN_CLOSE:
     w->should_close = 1;
-    PostMessageW(w->hwnd, WM_CLOSE, 0, 0);
     break;
   }
 }

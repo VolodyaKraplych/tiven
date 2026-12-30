@@ -160,6 +160,7 @@ void wayland_backend_poll(WaylandBackend *w, UIInputState *out) {
   out->scale = w->scale;
   out->resized = resized;
   out->should_close = w->should_close;
+  w->should_close = 0;
   out->key_pressed = w->key_pressed;
   out->mods = w->mods;
   out->text_len = w->text_len;

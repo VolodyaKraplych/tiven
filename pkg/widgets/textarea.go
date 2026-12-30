@@ -623,6 +623,18 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 	return changed, redraw
 }
 
+// NextBlinkMs returns milliseconds until the next caret blink toggle, or 0 if unfocused.
+func (ta *TextArea) NextBlinkMs() int {
+	if ta == nil || !ta.Focused {
+		return 0
+	}
+	rem := 530 - int(time.Since(ta.blinkEpoch).Milliseconds()%530)
+	if rem < 16 {
+		return 16
+	}
+	return rem
+}
+
 func (ta *TextArea) Draw(u *render.UIBuilder, pal *core.ThemePalette, r core.Rect, accent uint32) {
 	if ta == nil {
 		return

@@ -32,6 +32,9 @@ func (c *Context) TextInput(r Rect, ti *TextInput) bool {
 	if ti.Focused {
 		c.imeActive = true
 		c.imeRect = ti.CaretRect(r, c.Scale)
+		if !c.ReducedMotion {
+			c.requestWakeAfterMs(ti.NextBlinkMs())
+		}
 	}
 	if c.Focus != nil && c.Focus.IsFocused(id) {
 		widgets.DrawFocusRing(c.Builder, r, 6, c.Theme.FocusRing)
@@ -640,6 +643,9 @@ func (c *Context) CodeEditor(id string, r Rect, ce *CodeEditor) bool {
 	if ce.Focused {
 		c.imeActive = true
 		c.imeRect = ce.CaretRect()
+		if !c.ReducedMotion {
+			c.requestWakeAfterMs(ce.NextBlinkMs())
+		}
 	}
 	if c.Focus != nil && c.Focus.IsFocused(id) && !ce.Focused {
 		widgets.DrawFocusRing(c.Builder, r, 8, c.Theme.FocusRing)
@@ -922,6 +928,9 @@ func (c *Context) TextArea(r Rect, ta *TextArea) bool {
 		c.RequestFrame()
 	}
 	ta.Draw(c.Builder, c.Theme, r, c.Accent)
+	if ta.Focused && !c.ReducedMotion {
+		c.requestWakeAfterMs(ta.NextBlinkMs())
+	}
 	return changed
 }
 

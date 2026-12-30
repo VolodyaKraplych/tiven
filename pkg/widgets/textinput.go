@@ -48,6 +48,18 @@ func (ti *TextInput) Value() string {
 	return string(ti.Runes)
 }
 
+// NextBlinkMs returns milliseconds until the next caret blink toggle, or 0 if unfocused.
+func (ti *TextInput) NextBlinkMs() int {
+	if ti == nil || !ti.Focused {
+		return 0
+	}
+	rem := 530 - int(time.Since(ti.blinkEpoch).Milliseconds()%530)
+	if rem < 16 {
+		return 16
+	}
+	return rem
+}
+
 func (ti *TextInput) SetValue(s string) {
 	ti.Runes = []rune(s)
 	ti.Cursor = len(ti.Runes)

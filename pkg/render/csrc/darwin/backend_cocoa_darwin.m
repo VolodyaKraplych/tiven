@@ -6,9 +6,12 @@
 #include <float.h>
 #include "../common/ui_common.h"
 
+@class TivenWindowDelegate;
+
 typedef struct CocoaBackend {
   NSWindow *window;
   NSView *view;
+  TivenWindowDelegate *delegate;
   CpuRenderer *cpu;
   int width, height;
   int min_w, min_h;
@@ -21,6 +24,22 @@ typedef struct CocoaBackend {
   char text_utf8[32];
   char detail[128];
 } CocoaBackend;
+
+@interface TivenWindowDelegate : NSObject <NSWindowDelegate> {
+@public
+  CocoaBackend *_backend;
+}
+@end
+
+@implementation TivenWindowDelegate
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+  (void)sender;
+  if (_backend) {
+    _backend->should_close = 1;
+  }
+  return NO;
+}
+@end
 
 static void cocoa_apply_size_bounds(CocoaBackend *c) {
   if (!c || !c->window)
@@ -85,6 +104,12 @@ CocoaBackend *cocoa_backend_open(int width, int height, const char *title, int t
     }
     c->window = win;
     c->view = [win contentView];
+    TivenWindowDelegate *del = [[TivenWindowDelegate alloc] init];
+    if (del) {
+      del->_backend = c;
+      c->delegate = del;
+      [win setDelegate:del];
+    }
     c->width = width;
     c->height = height;
     c->resizable = resizable ? 1 : 0;
@@ -216,8 +241,6 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
         cpu_renderer_resize(c->cpu, (int)(nw * nsc), (int)(nh * nsc));
       }
     }
-    if (![c->window isVisible])
-      c->should_close = 1;
     out->mouse_x = c->mouse_x;
     out->mouse_y = c->mouse_y;
     out->mouse_down = c->mouse_down;
@@ -234,6 +257,7 @@ void cocoa_backend_poll(CocoaBackend *c, UIInputState *out) {
     out->scale = c->scale;
     out->resized = c->resized;
     out->should_close = c->should_close;
+    c->should_close = 0;
     c->clicked = c->right_clicked = c->scroll_y = c->key_pressed = c->text_len = c->resized = 0;
   }
 }
@@ -286,8 +310,13 @@ void cocoa_backend_close(CocoaBackend *c) {
     if (c->cpu)
       cpu_renderer_destroy(c->cpu);
     if (c->window) {
+      [c->window setDelegate:nil];
       [c->window close];
       [c->window release];
+    }
+    if (c->delegate) {
+      c->delegate->_backend = NULL;
+      [c->delegate release];
     }
   }
   free(c);

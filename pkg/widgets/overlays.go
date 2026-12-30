@@ -61,6 +61,7 @@ type WindowBar struct {
 	IconName      string
 	IconTexID     uint32
 	FixedSize     bool
+	CloseDisabled bool
 	lastClickTime time.Time
 }
 
@@ -98,7 +99,7 @@ func (wb *WindowBar) Update(width float32, in *core.InputSnapshot) (consumed boo
 	}
 	hovMin := minR.Contains(mx, my)
 	hovMax := !wb.FixedSize && maxR.Contains(mx, my)
-	hovClose := closeR.Contains(mx, my)
+	hovClose := !wb.CloseDisabled && closeR.Contains(mx, my)
 
 	if in.Clicked {
 		if hovClose && in.WindowAction != nil {
@@ -165,7 +166,7 @@ func (wb *WindowBar) Draw(u *render.UIBuilder, th *core.ThemePalette, width floa
 	mx, my := float32(in.MouseX), float32(in.MouseY)
 	hovMin := minR.Contains(mx, my)
 	hovMax := !wb.FixedSize && maxR.Contains(mx, my)
-	hovClose := closeR.Contains(mx, my)
+	hovClose := !wb.CloseDisabled && closeR.Contains(mx, my)
 
 	// Minimize (SDF bar)
 	minBg := th.Transparent
@@ -193,7 +194,9 @@ func (wb *WindowBar) Draw(u *render.UIBuilder, th *core.ThemePalette, width floa
 	// Close button
 	closeBg := th.Transparent
 	closeFg := th.BarFg
-	if hovClose {
+	if wb.CloseDisabled {
+		closeFg = core.WithAlpha(th.TextMuted, 128)
+	} else if hovClose {
 		closeBg = th.CloseHoverBg
 		closeFg = th.CloseHoverFg
 	}

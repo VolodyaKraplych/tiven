@@ -155,3 +155,86 @@ func TestDetectResizeEdgeAndWindowBarBounds(t *testing.T) {
 		t.Fatal("WindowBar.Update must return false for nil InputSnapshot")
 	}
 }
+
+func TestWindowBarCloseDisabledIgnoresClickAndSuppressesHover(t *testing.T) {
+	render.FontInit()
+	defer render.FontShutdown()
+
+	const winW = float32(800)
+	th := core.DefaultDarkTheme()
+	wb := &WindowBar{Title: "Locked", CloseDisabled: true}
+	_, _, closeR := wb.buttonRects(winW)
+	cx := int(closeR.X + closeR.W*0.5)
+	cy := int(closeR.Y + closeR.H*0.5)
+
+	actions := 0
+	in := &core.InputSnapshot{
+		IsCSD:        true,
+		Scale:        1.0,
+		MouseX:       cx,
+		MouseY:       cy,
+		Clicked:      true,
+		WindowAction: func(a core.WindowAction) { actions++ },
+	}
+	consumed, redraw := wb.Update(winW, in)
+	if !consumed || redraw {
+		t.Fatalf("CloseDisabled Update = (%v, %v), want (true, false)", consumed, redraw)
+	}
+	if actions != 0 {
+		t.Fatalf("CloseDisabled must ignore close click, got %d actions", actions)
+	}
+
+	uDis := render.NewUIBuilder(1.0)
+	wb.Draw(uDis, &th, winW, in, th.Accent)
+	disabledFg := core.WithAlpha(th.TextMuted, 128)
+	sawDisabledGlyph := false
+	for _, cmd := range uDis.Cmds() {
+		if cmd.Color == th.CloseHoverBg || cmd.Color == th.CloseHoverFg {
+			t.Fatalf("CloseDisabled must suppress close hover highlight, got color 0x%08X", cmd.Color)
+		}
+		if cmd.Kind == 6 && cmd.Color == disabledFg {
+			sawDisabledGlyph = true
+		}
+	}
+	if !sawDisabledGlyph {
+		t.Fatal("expected CloseDisabled X glyph lines to use muted disabled foreground")
+	}
+
+	// Enabling close restores hover highlight and WinClose action.
+	wb.CloseDisabled = false
+	var got []core.WindowAction
+	in.WindowAction = func(a core.WindowAction) { got = append(got, a) }
+	consumed, redraw = wb.Update(winW, in)
+	if !consumed || !redraw || len(got) != 1 || got[0] != core.WinClose {
+		t.Fatalf("enabled close click got consumed=%v redraw=%v actions=%v", consumed, redraw, got)
+	}
+	uEn := render.NewUIBuilder(1.0)
+	wb.Draw(uEn, &th, winW, in, th.Accent)
+	sawHoverBg := false
+	for _, cmd := range uEn.Cmds() {
+		if cmd.Color == th.CloseHoverBg {
+			sawHoverBg = true
+			break
+		}
+	}
+	if !sawHoverBg {
+		t.Fatal("expected enabled close hover to draw CloseHoverBg")
+	}
+
+	// Verify 0 heap allocations in Draw for both states.
+	uDis.Reset(1.0)
+	wb.CloseDisabled = true
+	if allocs := testing.AllocsPerRun(100, func() {
+		uDis.Reset(1.0)
+		wb.Draw(uDis, &th, winW, in, th.Accent)
+	}); allocs != 0 {
+		t.Fatalf("WindowBar.Draw (CloseDisabled=true) allocated %.2f times/run", allocs)
+	}
+	wb.CloseDisabled = false
+	if allocs := testing.AllocsPerRun(100, func() {
+		uDis.Reset(1.0)
+		wb.Draw(uDis, &th, winW, in, th.Accent)
+	}); allocs != 0 {
+		t.Fatalf("WindowBar.Draw (CloseDisabled=false) allocated %.2f times/run", allocs)
+	}
+}

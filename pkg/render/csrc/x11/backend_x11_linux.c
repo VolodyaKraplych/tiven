@@ -717,6 +717,7 @@ void x11_backend_poll(X11Backend *x, UIInputState *out) {
   out->height = x->height;
   out->resized = resized;
   out->should_close = x->should_close;
+  x->should_close = 0;
   out->key_pressed = x->key_pressed;
   out->mods = x->mods;
   out->dnd_active = x->dnd_active;

@@ -269,6 +269,18 @@ func (ce *CodeEditor) CaretRect() core.Rect {
 	return ce.lastCaretRect
 }
 
+// NextBlinkMs returns milliseconds until the next caret blink toggle, or 0 if unfocused.
+func (ce *CodeEditor) NextBlinkMs() int {
+	if ce == nil || !ce.Focused {
+		return 0
+	}
+	rem := 530 - int(time.Since(ce.blinkEpoch).Milliseconds()%530)
+	if rem < 16 {
+		return 16
+	}
+	return rem
+}
+
 func (ce *CodeEditor) tabSize() int {
 	if ce == nil || ce.TabSize <= 0 {
 		return 4

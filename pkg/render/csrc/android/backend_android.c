@@ -869,6 +869,7 @@ void android_backend_poll(AndroidBackend *a, UIInputState *out) {
   out->scale = a->scale;
   out->resized = a->resized;
   out->should_close = a->should_close;
+  a->should_close = 0;
   out->key_pressed = a->key_pressed;
   int copy_len = a->text_len;
   if (copy_len > (int)sizeof(out->text_utf8) - 1)

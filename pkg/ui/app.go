@@ -30,6 +30,7 @@ type Config struct {
 	Width          int
 	Height         int
 	FixedSize      bool
+	CloseDisabled  bool
 	MinWidth       int
 	MinHeight      int
 	MaxWidth       int
@@ -45,6 +46,7 @@ type Config struct {
 	MirrorAddr     string       // optional TCP listen addr (e.g. ":7777") for live command-buffer streaming
 	ReducedMotion  bool         // when true, animations snap immediately to final state without extra frames
 	EnableDevTools bool         // opt-in F12 Time-Travel DevTools overlay (also enabled via TIVEN_DEVTOOLS=1)
+	OnCloseRequest func() bool  // called on user/OS close requests; returning false cancels close
 }
 
 func devToolsEnabled(cfg Config) bool {
@@ -78,6 +80,7 @@ type Context struct {
 	pendingCtxMenu *widgets.ContextMenu
 	pendingModal   *widgets.ModalDialog
 	closeSelf      func()
+	onCloseRequest func() bool
 	setCursor      func(core.CursorShape)
 	setVSync       func(bool)
 	setTitle       func(string)
@@ -86,6 +89,7 @@ type Context struct {
 	customAccent   bool
 	splitDragID    string
 	animating      bool
+	nextWakeMs     int
 	screenshotPath string
 	droppedFiles   []string
 	imeActive      bool
@@ -163,6 +167,22 @@ func (c *Context) PopOpacity() {
 	if c != nil && c.Builder != nil {
 		c.Builder.PopOpacity()
 	}
+}
+
+func (c *Context) requestWakeAfterMs(ms int) {
+	if c == nil || ms <= 0 {
+		return
+	}
+	if c.nextWakeMs == 0 || ms < c.nextWakeMs {
+		c.nextWakeMs = ms
+	}
+}
+
+func effectiveWaitMs(baseWait, nextWakeMs int) int {
+	if nextWakeMs > 0 && nextWakeMs < baseWait {
+		return nextWakeMs
+	}
+	return baseWait
 }
 
 func inputTriggersRedraw(in *core.InputSnapshot) bool {
@@ -403,7 +423,13 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 		defer render.TextureDestroy(appIconTexID)
 	}
 
-	winBar := &widgets.WindowBar{Title: cfg.Title, IconName: cfg.AppIconName, IconTexID: appIconTexID, FixedSize: cfg.FixedSize}
+	winBar := &widgets.WindowBar{
+		Title:         cfg.Title,
+		IconName:      cfg.AppIconName,
+		IconTexID:     appIconTexID,
+		FixedSize:     cfg.FixedSize,
+		CloseDisabled: cfg.CloseDisabled,
+	}
 	focus := &core.FocusManager{}
 	insp := core.NewLayoutInspector()
 	mwm := intplatform.NewMultiWindowManager()
@@ -423,39 +449,47 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 	}
 
 	// Hoist method values outside the render loop to avoid per-frame allocations.
-	winAction := b.WindowAction
+	shouldQuit := false
+	var ctx *Context
+	winAction := func(a core.WindowAction) {
+		if a == core.WinClose {
+			ctx.RequestClose()
+			return
+		}
+		b.WindowAction(a)
+	}
 	winResize := b.WindowResize
 	setCursor := b.SetCursor
 	setVSync := b.SetVSync
 	setTitle := b.SetWindowTitle
 
-	shouldQuit := false
 	stateFile := os.Getenv("TIVEN_STATE_FILE")
 	stStore, _ := loadStateFile(stateFile)
-	ctx := &Context{
-		Builder:       builder,
-		Input:         &in,
-		Theme:         theme,
-		I18n:          bundle,
-		Focus:         focus,
-		Inspector:     insp,
-		Accent:        cfg.Accent,
-		BackendName:   reqBackend,
-		Detail:        b.Detail,
-		DevTools:      dev,
-		Toasts:        toasts,
-		windows:       mwm,
-		winBar:        winBar,
-		closeSelf:     func() { shouldQuit = true },
-		setCursor:     setCursor,
-		setVSync:      setVSync,
-		setTitle:      setTitle,
-		windowTitle:   cfg.Title,
-		vsync:         cfg.VSync,
-		ReducedMotion: cfg.ReducedMotion || os.Getenv("TIVEN_REDUCED_MOTION") == "1",
-		customAccent:  customAccent,
-		stateFile:     stateFile,
-		stateStore:    stStore,
+	ctx = &Context{
+		Builder:        builder,
+		Input:          &in,
+		Theme:          theme,
+		I18n:           bundle,
+		Focus:          focus,
+		Inspector:      insp,
+		Accent:         cfg.Accent,
+		BackendName:    reqBackend,
+		Detail:         b.Detail,
+		DevTools:       dev,
+		Toasts:         toasts,
+		windows:        mwm,
+		winBar:         winBar,
+		closeSelf:      func() { shouldQuit = true },
+		onCloseRequest: cfg.OnCloseRequest,
+		setCursor:      setCursor,
+		setVSync:       setVSync,
+		setTitle:       setTitle,
+		windowTitle:    cfg.Title,
+		vsync:          cfg.VSync,
+		ReducedMotion:  cfg.ReducedMotion || os.Getenv("TIVEN_REDUCED_MOTION") == "1",
+		customAccent:   customAccent,
+		stateFile:      stateFile,
+		stateStore:     stStore,
 	}
 	defer ctx.SaveState()
 
@@ -487,6 +521,7 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 		}
 		ctx.deltaTime = dt
 		ctx.animating = false
+		ctx.nextWakeMs = 0
 
 		b.Poll(&in)
 		if mirrorSrv != nil {
@@ -508,7 +543,11 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 		}
 		in.WindowAction = winAction
 		in.WindowResize = winResize
-		if in.ShouldClose || shouldQuit {
+		if in.ShouldClose {
+			in.ShouldClose = false
+			ctx.RequestClose()
+		}
+		if shouldQuit {
 			break
 		}
 		if in.Width <= 0 || in.Height <= 0 {
@@ -538,6 +577,9 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 			wbConsumed = true
 		} else if in.IsCSD {
 			wbConsumed, _ = winBar.Update(ctx.Width, &in)
+			if shouldQuit {
+				break
+			}
 		}
 
 		devConsumed := dev.Update(ctx.Width, ctx.Height, &in)
@@ -643,6 +685,7 @@ func Run(cfg Config, frame func(ctx *Context)) error {
 		} else {
 			elapsedMs := time.Since(now).Seconds() * 1000.0
 			waitMs := frameWaitMs(ctx.animating, ctx.vsync, b.FrameReady(), mwm.Count() > 0, stats.DirtyTiles, stats.DirtyW, stats.PresentMs, elapsedMs)
+			waitMs = effectiveWaitMs(waitMs, ctx.nextWakeMs)
 			b.WaitEvents(waitMs)
 		}
 	}
@@ -691,13 +734,28 @@ func (c *Context) OpenWindow(id, title string, width, height int, frame func(chi
 		Width:       width,
 		Height:      height,
 		Decor:       core.DecorAuto,
+		OnCloseRequest: func() bool {
+			if childCtx.onCloseRequest != nil && !childCtx.onCloseRequest() {
+				childCtx.RequestFrame()
+				return false
+			}
+			return true
+		},
 		OnUpdate: func(w *intplatform.SecondaryWindow, in *core.InputSnapshot) bool {
 			if w.Backend != nil && winAct == nil {
-				winAct = w.Backend.WindowAction
+				backendWinAct := w.Backend.WindowAction
+				winAct = func(a core.WindowAction) {
+					if a == core.WinClose {
+						childCtx.RequestClose()
+						return
+					}
+					backendWinAct(a)
+				}
 				winRes = w.Backend.WindowResize
 				setCur = w.Backend.SetCursor
 				setTitleFn = w.Backend.SetWindowTitle
 				closeFn = w.Close
+				childCtx.closeSelf = closeFn
 			}
 			in.WindowAction = winAct
 			in.WindowResize = winRes
@@ -729,6 +787,7 @@ func (c *Context) OpenWindow(id, title string, width, height int, frame func(chi
 			childCtx.Scale = in.EffectiveScale()
 			childCtx.deltaTime = 0.016
 			childCtx.animating = false
+			childCtx.nextWakeMs = 0
 			childCtx.pendingCtxMenu = nil
 			childCtx.pendingModal = nil
 			childCtx.setCursor = setCur
@@ -794,11 +853,45 @@ func (c *Context) CloseWindow(id string) {
 	}
 }
 
-// Close closes the current window (exits the app if called on the main window).
-func (c *Context) Close() {
-	if c.closeSelf != nil {
+// SetOnCloseRequest updates the close interception callback for user/OS close requests.
+// Returning false cancels closing and keeps the window open.
+func (c *Context) SetOnCloseRequest(fn func() bool) {
+	if c != nil {
+		c.onCloseRequest = fn
+	}
+}
+
+// SetCloseDisabled enables or disables the CSD WindowBar close button.
+func (c *Context) SetCloseDisabled(disabled bool) {
+	if c != nil && c.winBar != nil {
+		c.winBar.CloseDisabled = disabled
+	}
+}
+
+// RequestClose routes a user/OS close request through OnCloseRequest.
+// Returns false if intercepted and canceled, or true if closing proceeded.
+func (c *Context) RequestClose() bool {
+	if c == nil {
+		return false
+	}
+	if c.onCloseRequest != nil && !c.onCloseRequest() {
+		c.RequestFrame()
+		return false
+	}
+	c.Quit()
+	return true
+}
+
+// Quit exits the current window unconditionally without consulting OnCloseRequest.
+func (c *Context) Quit() {
+	if c != nil && c.closeSelf != nil {
 		c.closeSelf()
 	}
+}
+
+// Close exits the current window unconditionally (alias for Quit).
+func (c *Context) Close() {
+	c.Quit()
 }
 
 // WindowCount returns the number of currently open secondary OS windows.

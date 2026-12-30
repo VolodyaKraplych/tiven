@@ -7,35 +7,37 @@ import (
 
 // DialogOptions configures a secondary native window opened by MultiWindowManager.
 type DialogOptions struct {
-	ID            string
-	Title         string
-	MainBackend   string
-	Width         int
-	Height        int
-	Threads       int
-	VSync         bool
-	FixedSize     bool
-	ScaleOverride float32
-	Decor         core.DecorMode
-	OnUpdate      func(w *SecondaryWindow, in *core.InputSnapshot) (redraw bool)
-	OnDraw        func(w *SecondaryWindow, u *render.UIBuilder, in *core.InputSnapshot)
-	OnClose       func(w *SecondaryWindow)
+	ID             string
+	Title          string
+	MainBackend    string
+	Width          int
+	Height         int
+	Threads        int
+	VSync          bool
+	FixedSize      bool
+	ScaleOverride  float32
+	Decor          core.DecorMode
+	OnUpdate       func(w *SecondaryWindow, in *core.InputSnapshot) (redraw bool)
+	OnDraw         func(w *SecondaryWindow, u *render.UIBuilder, in *core.InputSnapshot)
+	OnCloseRequest func() bool
+	OnClose        func(w *SecondaryWindow)
 }
 
 // SecondaryWindow represents an independent native OS window (popover, inspector, or dialog)
 // managed alongside the main window in the same event loop.
 type SecondaryWindow struct {
-	ID       string
-	Title    string
-	Backend  *render.Backend
-	Builder  *render.UIBuilder
-	Input    core.InputSnapshot
-	Width    int
-	Height   int
-	Open     bool
-	OnUpdate func(w *SecondaryWindow, in *core.InputSnapshot) (redraw bool)
-	OnDraw   func(w *SecondaryWindow, u *render.UIBuilder, in *core.InputSnapshot)
-	OnClose  func(w *SecondaryWindow)
+	ID             string
+	Title          string
+	Backend        *render.Backend
+	Builder        *render.UIBuilder
+	Input          core.InputSnapshot
+	Width          int
+	Height         int
+	Open           bool
+	OnUpdate       func(w *SecondaryWindow, in *core.InputSnapshot) (redraw bool)
+	OnDraw         func(w *SecondaryWindow, u *render.UIBuilder, in *core.InputSnapshot)
+	OnCloseRequest func() bool
+	OnClose        func(w *SecondaryWindow)
 }
 
 // MultiWindowManager coordinates any number of secondary native Wayland/X11 windows
@@ -95,16 +97,17 @@ func (m *MultiWindowManager) OpenDialog(opts DialogOptions) (*SecondaryWindow, e
 	}
 
 	sw := &SecondaryWindow{
-		ID:       opts.ID,
-		Title:    opts.Title,
-		Backend:  b,
-		Builder:  render.NewUIBuilder(1.0),
-		Width:    opts.Width,
-		Height:   opts.Height,
-		Open:     true,
-		OnUpdate: opts.OnUpdate,
-		OnDraw:   opts.OnDraw,
-		OnClose:  opts.OnClose,
+		ID:             opts.ID,
+		Title:          opts.Title,
+		Backend:        b,
+		Builder:        render.NewUIBuilder(1.0),
+		Width:          opts.Width,
+		Height:         opts.Height,
+		Open:           true,
+		OnUpdate:       opts.OnUpdate,
+		OnDraw:         opts.OnDraw,
+		OnCloseRequest: opts.OnCloseRequest,
+		OnClose:        opts.OnClose,
 	}
 	m.Windows = append(m.Windows, sw)
 	sw.Step(true)
@@ -122,12 +125,21 @@ func (sw *SecondaryWindow) Step(forceRedraw bool) bool {
 		sw.Width = sw.Input.Width
 		sw.Height = sw.Input.Height
 	}
-	if sw.Input.ShouldClose || sw.Input.KeyPressed == core.KeyEsc {
+	redraw := forceRedraw
+	if sw.Input.ShouldClose {
+		sw.Input.ShouldClose = false
+		if sw.OnCloseRequest == nil || sw.OnCloseRequest() {
+			sw.Close()
+			return false
+		}
+		redraw = true
+	}
+	if sw.Input.KeyPressed == core.KeyEsc {
 		sw.Close()
 		return false
 	}
 
-	redraw := forceRedraw || sw.Input.Resized || sw.Input.Clicked || sw.Input.RightClicked ||
+	redraw = redraw || sw.Input.Resized || sw.Input.Clicked || sw.Input.RightClicked ||
 		sw.Input.ScrollY != 0 || sw.Input.KeyPressed != 0 || sw.Input.TextUTF8 != ""
 	if sw.OnUpdate != nil && sw.OnUpdate(sw, &sw.Input) {
 		redraw = true
