@@ -156,10 +156,14 @@ func (fm *FocusManager) BeginFrame(in *InputSnapshot, blocked bool) (redraw bool
 	if fm == nil || in == nil {
 		return false
 	}
-	if in.JustPressed() || in.KeyPressed == KeyEsc {
+	pointerClick := in.JustPressed() || (in.Clicked && !in.PrevDown)
+	if pointerClick || in.KeyPressed == KeyEsc {
 		if fm.KeyNavActive {
 			fm.KeyNavActive = false
 			redraw = true
+		}
+		if pointerClick {
+			fm.CurrentID = ""
 		}
 	}
 	if !blocked && in.KeyPressed == KeyTab && (in.Mods&(ModCtrl|ModAlt|ModSuper)) == 0 && len(fm.prevEntries) > 0 {
@@ -235,6 +239,15 @@ func (fm *FocusManager) Activated(id string, in *InputSnapshot) bool {
 		return false
 	}
 	return in.KeyPressed == KeyEnter || in.TextUTF8 == " "
+}
+
+// TrackFocus records id as the active control without enabling keyboard focus-ring visuals,
+// so a subsequent Tab or Shift+Tab advances relative to id.
+func (fm *FocusManager) TrackFocus(id string) {
+	if fm == nil {
+		return
+	}
+	fm.CurrentID = id
 }
 
 func (fm *FocusManager) SetFocus(id string) {

@@ -32,6 +32,7 @@ type TextInput struct {
 	cachedMask    bool
 	lastClickTime time.Time
 	lastClickX    int
+	focusID       string
 	history       textUndoHistory
 }
 
@@ -48,10 +49,68 @@ func (ti *TextInput) Value() string {
 	return string(ti.Runes)
 }
 
+// FocusID returns a stable per-widget focus identifier.
+func (ti *TextInput) FocusID() string {
+	if ti == nil {
+		return ""
+	}
+	if ti.focusID == "" {
+		ti.focusID = allocTextFocusID("ti#")
+	}
+	return ti.focusID
+}
+
+// Focus activates text editing on ti, placing the caret at the end of existing text
+// and resetting the cursor blink timer.
+func (ti *TextInput) Focus() {
+	if ti == nil {
+		return
+	}
+	ti.Focused = true
+	ti.Cursor = len(ti.Runes)
+	ti.SelAnchor = ti.Cursor
+	ti.dragging = false
+	ti.blinkEpoch = time.Now()
+	ti.history.breakCoalesce()
+}
+
+// EnsureCursorVisible adjusts horizontal scroll so the caret stays inside r.
+func (ti *TextInput) EnsureCursorVisible(r core.Rect, scale float32) {
+	if ti == nil {
+		return
+	}
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	ti.clampSelection()
+	padL := float32(12)
+	padR := float32(12)
+	if ti.Password {
+		padR = 36
+	}
+	innerW := r.W - padL - padR
+	if innerW < 10 {
+		innerW = 10
+	}
+	cx := ti.runeX(ti.Cursor, scale)
+	if cx-ti.ScrollX > innerW-4 {
+		ti.ScrollX = cx - innerW + 8
+	}
+	if cx-ti.ScrollX < 0 {
+		ti.ScrollX = cx
+	}
+	if ti.ScrollX < 0 {
+		ti.ScrollX = 0
+	}
+}
+
 // NextBlinkMs returns milliseconds until the next caret blink toggle, or 0 if unfocused.
 func (ti *TextInput) NextBlinkMs() int {
 	if ti == nil || !ti.Focused {
 		return 0
+	}
+	if ti.blinkEpoch.IsZero() {
+		ti.blinkEpoch = time.Now()
 	}
 	rem := 530 - int(time.Since(ti.blinkEpoch).Milliseconds()%530)
 	if rem < 16 {
@@ -527,7 +586,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 		}
 	}
 
-	if len(in.TextUTF8) > 0 && !shortcut {
+	if len(in.TextUTF8) > 0 && !shortcut && in.KeyPressed != core.KeyTab {
 		added := sanitizeSingleLineRunes(in.TextUTF8)
 		if len(added) > 0 {
 			kind := classifyInsertedRunes(added, ti.hasSelection())
@@ -540,24 +599,7 @@ func (ti *TextInput) Update(r core.Rect, in *core.InputSnapshot) (changed bool, 
 
 	if redraw {
 		ti.blinkEpoch = now
-		padR := float32(12)
-		if ti.Password {
-			padR = 36
-		}
-		innerW := r.W - padL - padR
-		if innerW < 10 {
-			innerW = 10
-		}
-		cx := ti.runeX(ti.Cursor, scale)
-		if cx-ti.ScrollX > innerW-4 {
-			ti.ScrollX = cx - innerW + 8
-		}
-		if cx-ti.ScrollX < 0 {
-			ti.ScrollX = cx
-		}
-		if ti.ScrollX < 0 {
-			ti.ScrollX = 0
-		}
+		ti.EnsureCursorVisible(r, scale)
 	}
 	if changed {
 		ti.cachedDirty = true

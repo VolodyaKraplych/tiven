@@ -8,26 +8,38 @@ import (
 // TextInput renders a single-line UTF-8 text input with selection, clipboard,
 // automatic Tab focus ring, and Flex Inspector registration.
 func (c *Context) TextInput(r Rect, ti *TextInput) bool {
-	if ti == nil {
+	if c == nil || c.Builder == nil || c.Input == nil || ti == nil {
 		return false
 	}
-	id := ti.Placeholder
-	if id == "" {
-		id = "TextInput"
+	label := ti.Placeholder
+	if label == "" {
+		label = "TextInput"
 	}
 	if c.Inspector != nil {
-		c.Inspector.Add(id, r, 2)
+		c.Inspector.Add(label, r, 2)
 	}
+	focusID := ti.FocusID()
 	if c.Focus != nil {
-		c.Focus.RegisterWithRole(id, "text", id)
-		if c.Focus.IsFocused(id) && c.Input.KeyPressed == KeyEnter && !ti.Focused {
-			ti.Focused = true
-		} else if !c.Focus.IsFocused(id) && ti.Focused && c.Input.KeyPressed == KeyTab {
+		c.Focus.RegisterWithRole(focusID, "text", label)
+		if c.Focus.IsFocused(focusID) {
+			if !ti.Focused {
+				ti.Focus()
+				ti.EnsureCursorVisible(r, c.Scale)
+				c.RequestFrame()
+			}
+		} else if c.Focus.KeyNavActive && ti.Focused {
 			ti.Focused = false
 			ti.SelAnchor = ti.Cursor
+			c.RequestFrame()
 		}
 	}
-	changed, _ := ti.Update(r, c.Input)
+	changed, redraw := ti.Update(r, c.Input)
+	if redraw {
+		c.RequestFrame()
+	}
+	if c.Focus != nil && ti.Focused && !c.Focus.KeyNavActive {
+		c.Focus.TrackFocus(focusID)
+	}
 	ti.Draw(c.Builder, c.Theme, r, c.Theme.Accent)
 	if ti.Focused {
 		c.imeActive = true
@@ -36,7 +48,7 @@ func (c *Context) TextInput(r Rect, ti *TextInput) bool {
 			c.requestWakeAfterMs(ti.NextBlinkMs())
 		}
 	}
-	if c.Focus != nil && c.Focus.IsFocused(id) {
+	if c.Focus != nil && c.Focus.IsFocused(focusID) {
 		widgets.DrawFocusRing(c.Builder, r, 6, c.Theme.FocusRing)
 	}
 	return changed
@@ -916,20 +928,45 @@ func (c *Context) TextArea(r Rect, ta *TextArea) bool {
 	if c == nil || c.Builder == nil || c.Input == nil || ta == nil {
 		return false
 	}
+	label := ta.Placeholder
+	if label == "" {
+		label = "TextArea"
+	}
 	if c.Inspector != nil {
-		id := ta.Placeholder
-		if id == "" {
-			id = "TextArea"
+		c.Inspector.Add(label, r, 2)
+	}
+	focusID := ta.FocusID()
+	if c.Focus != nil {
+		c.Focus.RegisterWithRole(focusID, "text", label)
+		if c.Focus.IsFocused(focusID) {
+			if !ta.Focused {
+				ta.Focus()
+				ta.EnsureCursorVisible(r, c.Scale)
+				c.RequestFrame()
+			}
+		} else if c.Focus.KeyNavActive && ta.Focused {
+			ta.Focused = false
+			ta.SelAnchor = ta.Cursor
+			c.RequestFrame()
 		}
-		c.Inspector.Add(id, r, 2)
 	}
 	changed, redraw := ta.Update(r, c.Input)
 	if redraw {
 		c.RequestFrame()
 	}
+	if c.Focus != nil && ta.Focused && !c.Focus.KeyNavActive {
+		c.Focus.TrackFocus(focusID)
+	}
 	ta.Draw(c.Builder, c.Theme, r, c.Accent)
-	if ta.Focused && !c.ReducedMotion {
-		c.requestWakeAfterMs(ta.NextBlinkMs())
+	if ta.Focused {
+		c.imeActive = true
+		c.imeRect = ta.CaretRect(r, c.Scale)
+		if !c.ReducedMotion {
+			c.requestWakeAfterMs(ta.NextBlinkMs())
+		}
+	}
+	if c.Focus != nil && c.Focus.IsFocused(focusID) {
+		widgets.DrawFocusRing(c.Builder, r, 6, c.Theme.FocusRing)
 	}
 	return changed
 }

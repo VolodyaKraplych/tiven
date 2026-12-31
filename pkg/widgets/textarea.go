@@ -33,6 +33,7 @@ type TextArea struct {
 	lastClickTime time.Time
 	lastClickX    int
 	lastClickY    int
+	focusID       string
 	history       textUndoHistory
 }
 
@@ -300,6 +301,74 @@ func (ta *TextArea) Stats() (linesCount, wordsCount, charsCount int) {
 	return
 }
 
+// FocusID returns a stable per-widget focus identifier.
+func (ta *TextArea) FocusID() string {
+	if ta == nil {
+		return ""
+	}
+	if ta.focusID == "" {
+		ta.focusID = allocTextFocusID("ta#")
+	}
+	return ta.focusID
+}
+
+// Focus activates text editing on ta, placing the caret at the end of existing text
+// and resetting the cursor blink timer.
+func (ta *TextArea) Focus() {
+	if ta == nil {
+		return
+	}
+	ta.Focused = true
+	ta.Cursor = len(ta.Runes)
+	ta.SelAnchor = ta.Cursor
+	ta.dragging = false
+	ta.blinkEpoch = time.Now()
+	ta.history.breakCoalesce()
+}
+
+// EnsureCursorVisible adjusts vertical scroll so the caret stays inside r.
+func (ta *TextArea) EnsureCursorVisible(r core.Rect, scale float32) {
+	if ta == nil {
+		return
+	}
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	ta.clampSelection()
+	padX, padY := float32(14), float32(12)
+	innerW := r.W - padX*2 - 12
+	lines := ta.wrapLines(innerW, scale)
+	li, _ := ta.locateCursor(lines, scale)
+	cy := float32(li) * ta.LineHeight
+	viewH := r.H - padY*2
+	if cy-ta.ScrollY < 0 {
+		ta.ScrollY = cy
+	}
+	if cy+ta.LineHeight-ta.ScrollY > viewH {
+		ta.ScrollY = cy + ta.LineHeight - viewH
+	}
+	if ta.ScrollY < 0 {
+		ta.ScrollY = 0
+	}
+}
+
+// CaretRect returns the logical caret rectangle for OS IME positioning.
+func (ta *TextArea) CaretRect(r core.Rect, scale float32) core.Rect {
+	if ta == nil {
+		return core.Rect{}
+	}
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	ta.clampSelection()
+	padX, padY := float32(14), float32(12)
+	innerW := r.W - padX*2 - 12
+	lines := ta.wrapLines(innerW, scale)
+	li, cx := ta.locateCursor(lines, scale)
+	ly := r.Y + padY + float32(li)*ta.LineHeight - ta.ScrollY
+	return core.Rect{X: r.X + padX + cx, Y: ly, W: 2, H: max(ta.LineHeight-3, 12)}
+}
+
 func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, redraw bool) {
 	if ta == nil || in == nil {
 		return false, false
@@ -337,7 +406,8 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		return ta.hitRuneOnLine(lines[li], lx, scale)
 	}
 
-	if in.JustPressed() {
+	pressed := in.JustPressed() || (in.Clicked && !in.PrevDown)
+	if pressed {
 		if inside {
 			if !ta.Focused {
 				ta.Focused = true
@@ -362,7 +432,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 				if (in.Mods & core.ModShift) == 0 {
 					ta.SelAnchor = idx
 				}
-				ta.dragging = true
+				ta.dragging = in.MouseDown
 			}
 			ta.history.breakCoalesce()
 			ta.blinkEpoch = now
@@ -593,7 +663,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 		}
 	}
 
-	if len(in.TextUTF8) > 0 && !shortcut {
+	if len(in.TextUTF8) > 0 && !shortcut && in.KeyPressed != core.KeyTab {
 		added := sanitizeMultilineRunes(in.TextUTF8)
 		if len(added) > 0 {
 			kind := classifyInsertedRunes(added, ta.hasSelection())
@@ -606,19 +676,7 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 
 	if redraw {
 		ta.blinkEpoch = now
-		lines = ta.wrapLines(innerW, scale)
-		li, _ := ta.locateCursor(lines, scale)
-		cy := float32(li) * ta.LineHeight
-		viewH := r.H - padY*2
-		if cy-ta.ScrollY < 0 {
-			ta.ScrollY = cy
-		}
-		if cy+ta.LineHeight-ta.ScrollY > viewH {
-			ta.ScrollY = cy + ta.LineHeight - viewH
-		}
-		if ta.ScrollY < 0 {
-			ta.ScrollY = 0
-		}
+		ta.EnsureCursorVisible(r, scale)
 	}
 	return changed, redraw
 }
@@ -627,6 +685,9 @@ func (ta *TextArea) Update(r core.Rect, in *core.InputSnapshot) (changed bool, r
 func (ta *TextArea) NextBlinkMs() int {
 	if ta == nil || !ta.Focused {
 		return 0
+	}
+	if ta.blinkEpoch.IsZero() {
+		ta.blinkEpoch = time.Now()
 	}
 	rem := 530 - int(time.Since(ta.blinkEpoch).Milliseconds()%530)
 	if rem < 16 {

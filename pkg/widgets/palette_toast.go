@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
 	"github.com/VolodyaKraplych/tiven/pkg/i18n"
@@ -239,13 +240,150 @@ const (
 	ToastError
 )
 
+const (
+	toastBaseWidth    = float32(310)
+	toastMinCardH     = float32(58)
+	toastGap          = float32(8)
+	toastTextPadL     = float32(38)
+	toastTextPadR     = float32(14)
+	toastPadTop       = float32(10)
+	toastPadBottom    = float32(12)
+	toastTitleLineH   = float32(16)
+	toastBodyLineH    = float32(15)
+	toastTitleBodyGap = float32(2)
+	toastTitleMaxLn   = 2
+	toastBodyMaxLn    = 4
+)
+
 type ToastItem struct {
-	Title     string
-	Body      string
-	Kind      ToastKind
-	CreatedAt time.Time
-	Duration  time.Duration
-	Slide     core.Spring
+	Title       string
+	Body        string
+	Kind        ToastKind
+	CreatedAt   time.Time
+	Duration    time.Duration
+	Slide       core.Spring
+	cachedScale float32
+	cachedTextW float32
+	cachedTitle string
+	cachedBody  string
+	titleLines  []string
+	bodyLines   []string
+	cachedH     float32
+}
+
+func wrapClampedLines(s string, fontID core.FontID, pxSize int, maxW, scale float32, maxLines int) []string {
+	if s == "" || maxLines <= 0 {
+		return nil
+	}
+	if maxW < 10 {
+		maxW = 10
+	}
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	var lines []string
+	remaining := norm
+	for remaining != "" && len(lines) < maxLines {
+		para, rest, _ := strings.Cut(remaining, "\n")
+		remaining = rest
+		para = strings.TrimSpace(para)
+		if para == "" {
+			continue
+		}
+		for para != "" && len(lines) < maxLines {
+			if len(lines) == maxLines-1 {
+				more := strings.TrimSpace(remaining) != ""
+				w, _ := render.MeasureText(para, fontID, pxSize, scale)
+				if w > maxW {
+					lines = append(lines, TruncateText(para, fontID, pxSize, maxW, scale))
+				} else if more {
+					lines = append(lines, TruncateText(para+"...", fontID, pxSize, maxW, scale))
+				} else {
+					lines = append(lines, para)
+				}
+				para = ""
+				break
+			}
+			w, _ := render.MeasureText(para, fontID, pxSize, scale)
+			if w <= maxW {
+				lines = append(lines, para)
+				para = ""
+				break
+			}
+			// Find longest UTF-8 rune boundary prefix fitting within maxW.
+			runeEnds := make([]int, 0, len(para))
+			for idx := range para {
+				if idx > 0 {
+					runeEnds = append(runeEnds, idx)
+				}
+			}
+			runeEnds = append(runeEnds, len(para))
+			lo, hi := 0, len(runeEnds)-1
+			bestIdx := 0
+			for lo <= hi {
+				mid := (lo + hi) / 2
+				cw, _ := render.MeasureText(para[:runeEnds[mid]], fontID, pxSize, scale)
+				if cw <= maxW {
+					bestIdx = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			splitAt := runeEnds[bestIdx]
+			if splitAt <= 0 {
+				_, sz := utf8.DecodeRuneInString(para)
+				splitAt = max(sz, 1)
+			}
+			// Prefer breaking at the last whitespace within the fitting prefix.
+			ws := -1
+			for i := splitAt - 1; i > 0; i-- {
+				if para[i] == ' ' || para[i] == '\t' {
+					ws = i
+					break
+				}
+			}
+			if ws > 0 {
+				line := strings.TrimRight(para[:ws], " \t")
+				para = strings.TrimLeft(para[ws:], " \t")
+				lines = append(lines, line)
+			} else {
+				lines = append(lines, para[:splitAt])
+				para = strings.TrimLeft(para[splitAt:], " \t")
+			}
+		}
+	}
+	return lines
+}
+
+func (it *ToastItem) ensureLayout(textW, scale float32) float32 {
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	if textW < 10 {
+		textW = 10
+	}
+	if it.cachedH > 0 && it.cachedTextW == textW && it.cachedScale == scale && it.cachedTitle == it.Title && it.cachedBody == it.Body {
+		return it.cachedH
+	}
+	it.titleLines = wrapClampedLines(it.Title, core.FontBold, 12, textW, scale, toastTitleMaxLn)
+	it.bodyLines = wrapClampedLines(it.Body, core.FontSans, 11, textW, scale, toastBodyMaxLn)
+	it.cachedTitle = it.Title
+	it.cachedBody = it.Body
+	it.cachedTextW = textW
+	it.cachedScale = scale
+
+	h := toastPadTop + float32(len(it.titleLines))*toastTitleLineH + float32(len(it.bodyLines))*toastBodyLineH + toastPadBottom
+	if len(it.titleLines) > 0 && len(it.bodyLines) > 0 {
+		h += toastTitleBodyGap
+	}
+	if h < toastMinCardH {
+		h = toastMinCardH
+	}
+	it.cachedH = h
+	return h
 }
 
 type ToastManager struct {
@@ -295,15 +433,23 @@ func (tm *ToastManager) StepAnim(dt float32) bool {
 	return len(tm.Items) > 0
 }
 
+func (tm *ToastManager) toastWidth(winW float32) float32 {
+	tw := toastBaseWidth
+	if winW > 0 && winW-36 < tw {
+		tw = max(winW-36, 120)
+	}
+	return tw
+}
+
 func (tm *ToastManager) toastLayout(winW, winH, bottomOffset float32) (tw, cardH, startY, stepY float32) {
-	tw = 310
-	cardH = 58
+	tw = tm.toastWidth(winW)
+	cardH = toastMinCardH
 	startY = winH - 18 - bottomOffset - cardH
-	stepY = -(cardH + 8)
+	stepY = -(cardH + toastGap)
 	// When bottom offset pushes the first toast under the CSD WindowBar, stack from top-right downward.
 	if startY < 48 {
 		startY = 52
-		stepY = cardH + 8
+		stepY = cardH + toastGap
 	}
 	return tw, cardH, startY, stepY
 }
@@ -313,17 +459,33 @@ func (tm *ToastManager) Update(winW, winH float32, in *core.InputSnapshot) bool 
 }
 
 func (tm *ToastManager) UpdateWithBottomOffset(winW, winH, bottomOffset float32, in *core.InputSnapshot) bool {
-	if len(tm.Items) == 0 || !in.Clicked {
+	if len(tm.Items) == 0 || in == nil || !in.Clicked {
 		return false
 	}
-	tw, cardH, y, stepY := tm.toastLayout(winW, winH, bottomOffset)
+	tw, _, baseStartY, _ := tm.toastLayout(winW, winH, bottomOffset)
+	textW := max(tw-toastTextPadL-toastTextPadR, 10)
+	scale := in.EffectiveScale()
+	bottomUp := baseStartY >= 48
+	edge := winH - 18 - bottomOffset
+	if !bottomUp {
+		edge = 52
+	}
 	for i := range slices.Backward(tm.Items) {
+		it := tm.Items[i]
+		cardH := it.ensureLayout(textW, scale)
+		var y float32
+		if bottomUp {
+			y = edge - cardH
+			edge = y - toastGap
+		} else {
+			y = edge
+			edge = y + cardH + toastGap
+		}
 		r := core.Rect{X: winW - 18 - tw, Y: y, W: tw, H: cardH}
 		if r.Contains(float32(in.MouseX), float32(in.MouseY)) {
 			tm.Items = append(tm.Items[:i], tm.Items[i+1:]...)
 			return true
 		}
-		y += stepY
 	}
 	return false
 }
@@ -333,14 +495,33 @@ func (tm *ToastManager) Draw(u *render.UIBuilder, th *core.ThemePalette, winW, w
 }
 
 func (tm *ToastManager) DrawWithBottomOffset(u *render.UIBuilder, th *core.ThemePalette, winW, winH, bottomOffset float32) {
-	if len(tm.Items) == 0 {
+	if len(tm.Items) == 0 || u == nil {
 		return
 	}
 	th = core.ResolveTheme(th)
-	tw, cardH, y, stepY := tm.toastLayout(winW, winH, bottomOffset)
+	tw, _, baseStartY, _ := tm.toastLayout(winW, winH, bottomOffset)
+	textW := max(tw-toastTextPadL-toastTextPadR, 10)
+	scale := u.Scale
+	if scale <= 0.1 {
+		scale = 1.0
+	}
+	bottomUp := baseStartY >= 48
+	edge := winH - 18 - bottomOffset
+	if !bottomUp {
+		edge = 52
+	}
 	now := time.Now()
 
 	for _, it := range slices.Backward(tm.Items) {
+		cardH := it.ensureLayout(textW, scale)
+		var y float32
+		if bottomUp {
+			y = edge - cardH
+			edge = y - toastGap
+		} else {
+			y = edge
+			edge = y + cardH + toastGap
+		}
 
 		var col uint32
 		var iconName string
@@ -365,8 +546,20 @@ func (tm *ToastManager) DrawWithBottomOffset(u *render.UIBuilder, th *core.Theme
 		u.Rect(x+1, y+6, 3, cardH-12, col, col, 0, 1.5, 0)
 
 		render.DrawIcon(u, iconName, x+14, y+14, 16, col)
-		u.Text(x+38, y+10, core.FontBold, 12, th.TextPrimary, it.Title)
-		u.Text(x+38, y+28, core.FontSans, 11, th.TextMuted, it.Body)
+		u.PushClip(x+toastTextPadL, y+8, textW, max(cardH-16, 4))
+		ty := y + toastPadTop
+		for _, ln := range it.titleLines {
+			u.Text(x+toastTextPadL, ty, core.FontBold, 12, th.TextPrimary, ln)
+			ty += toastTitleLineH
+		}
+		if len(it.titleLines) > 0 && len(it.bodyLines) > 0 {
+			ty += toastTitleBodyGap
+		}
+		for _, ln := range it.bodyLines {
+			u.Text(x+toastTextPadL, ty, core.FontSans, 11, th.TextMuted, ln)
+			ty += toastBodyLineH
+		}
+		u.PopClip()
 
 		// Countdown progress bar at bottom
 		rem := 1.0 - float32(now.Sub(it.CreatedAt).Seconds()/it.Duration.Seconds())
@@ -377,8 +570,6 @@ func (tm *ToastManager) DrawWithBottomOffset(u *render.UIBuilder, th *core.Theme
 			rem = 1
 		}
 		u.Rect(x+8, y+cardH-5, (tw-16)*rem, 2.5, col, col, 0, 1.25, 0)
-
-		y += stepY
 	}
 }
 

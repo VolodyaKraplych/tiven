@@ -2,12 +2,20 @@ package widgets
 
 import (
 	"hash/maphash"
+	"strconv"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/VolodyaKraplych/tiven/pkg/core"
 	"github.com/VolodyaKraplych/tiven/pkg/render"
 )
+
+var nextTextFocusID atomic.Uint64
+
+func allocTextFocusID(prefix string) string {
+	return prefix + strconv.FormatUint(nextTextFocusID.Add(1), 10)
+}
 
 // Unicode Word-Boundary Helpers (Cyrillic + Latin + Digits)
 

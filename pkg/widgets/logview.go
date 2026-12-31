@@ -95,11 +95,74 @@ func (lv *LogView) ensureInitLocked() *ScrollView {
 	return lv.Scroll
 }
 
+func logInnerRect(r core.Rect) core.Rect {
+	w := max(r.W-4, 0)
+	h := max(r.H-4, 0)
+	return core.Rect{X: r.X + 2, Y: r.Y + 2, W: w, H: h}
+}
+
+func sanitizeLogLine(msg string) string {
+	needsSanitize := false
+	for i := range len(msg) {
+		b := msg[i]
+		if b < 0x20 || b == 0x7F {
+			needsSanitize = true
+			break
+		}
+	}
+	if !needsSanitize {
+		return msg
+	}
+	out := make([]rune, 0, len(msg))
+	pendingCR := false
+	for _, r := range msg {
+		switch r {
+		case '\r':
+			pendingCR = true
+		case '\b':
+			if !pendingCR && len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+		case '\t':
+			if pendingCR {
+				out = out[:0]
+				pendingCR = false
+			}
+			spaces := 4 - (len(out) % 4)
+			for range spaces {
+				out = append(out, ' ')
+			}
+		default:
+			if r < 0x20 || r == 0x7F {
+				continue
+			}
+			if pendingCR {
+				out = out[:0]
+				pendingCR = false
+			}
+			out = append(out, r)
+		}
+	}
+	return string(out)
+}
+
+// IsAutoScrolling reports whether LogView is currently pinned to follow new lines.
+func (lv *LogView) IsAutoScrolling() bool {
+	if lv == nil {
+		return false
+	}
+	lv.mu.Lock()
+	active := lv.AutoScroll && !lv.userPaused
+	lv.mu.Unlock()
+	return active
+}
+
 // Append writes a log entry into the ring buffer without growing the backing slice.
 func (lv *LogView) Append(level LogLevel, msg string) {
 	if lv == nil {
 		return
 	}
+	msg = sanitizeLogLine(msg)
 	lv.mu.Lock()
 	sv := lv.ensureInitLocked()
 	lv.entries[lv.head] = LogEntry{Level: level, Message: msg}
@@ -175,31 +238,61 @@ func (lv *LogView) ensureScroll() *ScrollView {
 	return lv.ensureInitLocked()
 }
 
-// Update handles wheel/scrollbar scrolling, auto-scroll pause/resume, and Ctrl+C copy.
+// Update handles wheel/scrollbar/keyboard scrolling, auto-scroll pause/resume, and Ctrl+C copy.
 func (lv *LogView) Update(r core.Rect, in *core.InputSnapshot) bool {
 	if lv == nil || in == nil {
 		return false
 	}
 	lv.mu.Lock()
 	sv := lv.ensureScroll()
-	lv.lastViewH = r.H
+	inner := logInnerRect(r)
+	lv.lastViewH = inner.H
 	sv.ContentHeight = lv.contentHeightLocked()
+	maxY := lv.maxScrollLocked(inner.H)
+	if lv.AutoScroll && !lv.userPaused {
+		sv.OffsetY = maxY
+		sv.TargetY = maxY
+	}
+	wasDragging := sv.dragBar
 	prevTarget := sv.TargetY
-	scrolled := sv.Update(r, in, 1.0)
-	maxY := lv.maxScrollLocked(r.H)
+	scrolled := sv.Update(inner, in, 1.0)
 	inside := r.Contains(float32(in.MouseX), float32(in.MouseY))
-	if sv.dragBar && sv.TargetY < maxY-4 {
-		lv.userPaused = true
-	} else if inside {
-		if in.ScrollY < 0 {
-			lv.userPaused = true
-		} else if sv.TargetY >= maxY-4 || (sv.TargetY > prevTarget && sv.TargetY >= maxY-4) {
-			lv.userPaused = false
+
+	keyScrolledUp := false
+	keyScrolledDown := false
+	if inside && maxY > 0 {
+		switch in.KeyPressed {
+		case core.KeyUp:
+			sv.TargetY = max(sv.TargetY-lv.RowHeight, 0)
+			scrolled = true
+			keyScrolledUp = true
+		case core.KeyHome:
+			sv.TargetY = 0
+			sv.OffsetY = 0
+			scrolled = true
+			keyScrolledUp = true
+		case core.KeyDown:
+			sv.TargetY = min(sv.TargetY+lv.RowHeight, maxY)
+			scrolled = true
+			keyScrolledDown = true
+		case core.KeyEnd:
+			sv.TargetY = maxY
+			sv.OffsetY = maxY
+			scrolled = true
+			keyScrolledDown = true
 		}
 	}
+
+	wheelUp := inside && in.ScrollY < 0
+	draggedUp := sv.dragBar && (sv.TargetY < prevTarget || (!wasDragging && sv.TargetY < maxY-4))
 	if maxY == 0 {
 		lv.userPaused = false
+	} else if (wheelUp || draggedUp || keyScrolledUp) && sv.TargetY < maxY-4 {
+		lv.userPaused = true
+	} else if ((sv.dragBar && !draggedUp) || (inside && in.ScrollY > 0) || keyScrolledDown) && sv.TargetY >= maxY-4 {
+		lv.userPaused = false
 	}
+
 	shortcut := (in.Mods&(core.ModCtrl|core.ModSuper)) != 0 && (in.Mods&core.ModAlt) == 0
 	wantCopy := shortcut && (in.KeyPressed == 'c' || in.KeyPressed == 'C') && inside
 	lv.mu.Unlock()
@@ -217,17 +310,18 @@ func (lv *LogView) StepAnim(r core.Rect, dt float32) bool {
 	}
 	lv.mu.Lock()
 	sv := lv.ensureScroll()
-	lv.lastViewH = r.H
+	inner := logInnerRect(r)
+	lv.lastViewH = inner.H
 	sv.ContentHeight = lv.contentHeightLocked()
-	maxY := lv.maxScrollLocked(r.H)
+	maxY := lv.maxScrollLocked(inner.H)
 	if lv.AutoScroll && !lv.userPaused {
 		sv.TargetY = maxY
 		sv.OffsetY = maxY
 		lv.mu.Unlock()
 		return false
 	}
-	active := sv.StepAnim(r.H, dt)
-	if sv.OffsetY >= maxY-4 {
+	active := sv.StepAnim(inner.H, dt)
+	if sv.TargetY >= maxY-4 && sv.OffsetY >= maxY-4 {
 		lv.userPaused = false
 	}
 	lv.mu.Unlock()
@@ -248,11 +342,16 @@ func (lv *LogView) Draw(u *render.UIBuilder, th *core.ThemePalette, r core.Rect,
 	defer lv.mu.Unlock()
 
 	sv := lv.ensureScroll()
-	lv.lastViewH = r.H
+	inner := logInnerRect(r)
+	lv.lastViewH = inner.H
 	sv.ContentHeight = lv.contentHeightLocked()
+	if lv.AutoScroll && !lv.userPaused {
+		maxY := lv.maxScrollLocked(inner.H)
+		sv.OffsetY = maxY
+		sv.TargetY = maxY
+	}
 
 	u.Rect(r.X, r.Y, r.W, r.H, th.Sunken, th.Sunken, th.Border, 8, 1.0)
-	inner := core.Rect{X: r.X + 2, Y: r.Y + 2, W: r.W - 4, H: r.H - 4}
 	lv.Scroll.Begin(u, inner, false)
 
 	if lv.count > 0 {
